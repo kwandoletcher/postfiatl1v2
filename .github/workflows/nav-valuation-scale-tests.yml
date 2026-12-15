@@ -12,6 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: The four valuation-scale tests pass with the guard
+        working-directory: tools/nav-reserve-proof
+        run: cargo test --locked -p reserve-proof-types -- valuation_scale_1e
       - name: Test and format-check the open proof kit, as product-security-ci does
         working-directory: tools/nav-reserve-proof
         run: |
@@ -25,15 +28,19 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
-      - name: Restore the dispatch from upstream main 95e4ca6, keeping the new assertions
+      - name: Changes against upstream main 95e4ca6 (non-test code changes only in lib.rs)
+        run: git diff --stat 95e4ca6066e778f879a30d51b3b551742c8d67de HEAD
+      - name: Restore the dispatch from upstream main 95e4ca6, keeping the new tests
         run: git checkout 95e4ca6066e778f879a30d51b3b551742c8d67de -- tools/nav-reserve-proof/crates/reserve-proof-types/src/lib.rs
-      - name: The new assertions fail without the guard
+      - name: Without the guard the 1e6 refusal tests fail and the 1e8 acceptance tests pass
         working-directory: tools/nav-reserve-proof
         run: |
           set +e
-          cargo test --locked -p reserve-proof-types -- verifies_full_aave_checkpoint_state_owner_and_guest_dispatch registered_guest_dispatch_executes_hyperliquid_verifier 2>&1 | tee out.txt
+          cargo test --locked -p reserve-proof-types -- valuation_scale_1e 2>&1 | tee out.txt
           status=${PIPESTATUS[0]}
           set -e
           test "$status" -ne 0
-          grep -E "verifies_full_aave_checkpoint_state_owner_and_guest_dispatch \.\.\. FAILED" out.txt
-          grep -E "registered_guest_dispatch_executes_hyperliquid_verifier \.\.\. FAILED" out.txt
+          grep -E "guest_dispatch_refuses_aave_evidence_at_valuation_scale_1e6 \.\.\. FAILED" out.txt
+          grep -E "guest_dispatch_refuses_hyperliquid_evidence_at_valuation_scale_1e6 \.\.\. FAILED" out.txt
+          grep -E "guest_dispatch_accepts_aave_evidence_at_valuation_scale_1e8 \.\.\. ok" out.txt
+          grep -E "guest_dispatch_accepts_hyperliquid_evidence_at_valuation_scale_1e8 \.\.\. ok" out.txt
