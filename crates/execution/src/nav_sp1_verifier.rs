@@ -6,7 +6,80 @@ use postfiat_types::{
 };
 #[cfg(test)]
 use postfiat_types::NAV_SP1_POLICY_HASH_HEX_LEN;
-use sp1_verifier::{Groth16Verifier, GROTH16_VK_BYTES};
+use ark_bn254::Bn254;
+use ark_groth16::{prepare_verifying_key, Groth16, PreparedVerifyingKey};
+use crate::sp1_groth16_ark::{
+    load_ark_groth16_verifying_key_from_bytes, load_ark_proof_from_bytes,
+    load_ark_public_inputs_from_bytes,
+};
+use sp1_verifier::{
+    blake3_hash, decode_sp1_vkey_hash, hash_public_inputs, hash_public_inputs_with_fn,
+    sha256_hash, GROTH16_VK_BYTES, VK_ROOT_BYTES,
+};
+
+/// SP1's Groth16 verifying key, prepared once for arkworks.
+static SP1_GROTH16_PVK: std::sync::LazyLock<Option<PreparedVerifyingKey<Bn254>>> =
+    std::sync::LazyLock::new(|| {
+        load_ark_groth16_verifying_key_from_bytes(&GROTH16_VK_BYTES)
+            .ok()
+            .map(|vk| prepare_verifying_key(&vk))
+    });
+
+/// BN254 base-field modulus q, big-endian.
+const BN254_FQ_MODULUS_BE: [u8; 32] = [
+    0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58, 0x5d,
+    0x97, 0x81, 0x6a, 0x91, 0x68, 0x71, 0xca, 0x8d, 0x3c, 0x20, 0x8c, 0x16, 0xd8, 0x7c, 0xfd, 0x47,
+];
+
+/// substrate-bn's loader rejects any coordinate >= q and the all-zero point.
+/// arkworks instead reads the top two bits of y as flags and loads all-zero as
+/// the identity, so both are refused here before arkworks sees the bytes.
+fn sp1_groth16_points_canonical(points: &[u8]) -> bool {
+    points.len() == 256
+        && points.chunks_exact(32).all(|c| c < &BN254_FQ_MODULUS_BE[..])
+        && [0..64, 64..192, 192..256]
+            .into_iter()
+            .all(|range| points[range].iter().any(|byte| *byte != 0))
+}
+
+/// The accept/reject rule of `sp1_verifier::Groth16Verifier::verify`, step for
+/// step, with the BN254 arithmetic done by arkworks instead of substrate-bn.
+fn sp1_groth16_accepts(proof: &[u8], public_values: &[u8], program_vkey: &str) -> bool {
+    let Some(pvk) = SP1_GROTH16_PVK.as_ref() else {
+        return false;
+    };
+    if proof.len() < 4 + 32 + 32 + 32 || sha256_hash(&GROTH16_VK_BYTES)[..4] != proof[..4] {
+        return false;
+    }
+    let Ok(vkey_hash) = decode_sp1_vkey_hash(program_vkey) else {
+        return false;
+    };
+    let (Ok(exit), Ok(root), Ok(nonce)) = (
+        <[u8; 32]>::try_from(&proof[4..36]),
+        <[u8; 32]>::try_from(&proof[36..68]),
+        <[u8; 32]>::try_from(&proof[68..100]),
+    ) else {
+        return false;
+    };
+    if root != *VK_ROOT_BYTES || exit != [0u8; 32] {
+        return false;
+    }
+    if !sp1_groth16_points_canonical(&proof[100..]) {
+        return false;
+    }
+    let Ok(groth16_proof) = load_ark_proof_from_bytes(&proof[100..]) else {
+        return false;
+    };
+    [
+        hash_public_inputs(public_values),
+        hash_public_inputs_with_fn(public_values, blake3_hash),
+    ]
+    .iter()
+    .any(|digest| {
+        let inputs = load_ark_public_inputs_from_bytes(&vkey_hash, digest, &exit, &root, &nonce);
+        Groth16::<Bn254>::verify_proof(pvk, &groth16_proof, &inputs).unwrap_or(false)
+    })
+}
 
 /// Public values decoded from the SP1 aggregate proof after Groth16 verification.
 ///
@@ -141,13 +214,11 @@ pub fn verify_bounded_sp1_groth16_with_config(
     if sp1_public_values.len() as u64 > max_public_values_bytes {
         return Err(NavSp1VerifyError::PublicValuesTooLarge);
     }
-    Groth16Verifier::verify(
-        sp1_proof_bytes,
-        sp1_public_values,
-        sp1_program_vkey,
-        &GROTH16_VK_BYTES,
-    )
-    .map_err(|_| NavSp1VerifyError::Groth16Invalid)
+    if sp1_groth16_accepts(sp1_proof_bytes, sp1_public_values, sp1_program_vkey) {
+        Ok(())
+    } else {
+        Err(NavSp1VerifyError::Groth16Invalid)
+    }
 }
 
 impl NavSp1VerifyError {
@@ -479,13 +550,9 @@ pub fn verify_sp1_groth16_with_options(
         return Err(NavSp1VerifyError::PublicValuesTooLarge);
     }
 
-    Groth16Verifier::verify(
-        sp1_proof_bytes,
-        sp1_public_values,
-        &profile.sp1_program_vkey,
-        &GROTH16_VK_BYTES,
-    )
-    .map_err(|_| NavSp1VerifyError::Groth16Invalid)?;
+    if !sp1_groth16_accepts(sp1_proof_bytes, sp1_public_values, &profile.sp1_program_vkey) {
+        return Err(NavSp1VerifyError::Groth16Invalid);
+    }
 
     let decoded = decode_aggregate_v2_totals(sp1_public_values)?;
     let matches_cash_included = decoded.verified_net_assets == verified_net_assets;
@@ -1227,5 +1294,45 @@ mod unit_tests {
             ),
             Err(NavSp1VerifyError::ControlledValueForbidden)
         );
+    }
+}
+
+#[cfg(test)]
+mod sp1_groth16_guard_tests {
+    use super::*;
+
+    const VKEY: &str = "0x000c7271e0711abce0c61d293222fd4a144599a779db8cadadc4df35e31a4100";
+
+    fn reference(proof: &[u8], public_values: &[u8]) -> bool {
+        sp1_verifier::Groth16Verifier::verify(proof, public_values, VKEY, &GROTH16_VK_BYTES).is_ok()
+    }
+
+    #[test]
+    fn arkworks_path_matches_sp1_verifier_on_flag_bits_and_identity() {
+        let proof = postfiat_crypto_provider::hex_to_bytes(
+            include_str!("../testdata/nav-reserve-v1-qualified-proof-calldata.hex").trim(),
+        )
+        .expect("proof");
+        let public_values = postfiat_crypto_provider::hex_to_bytes(
+            include_str!("../testdata/nav-reserve-v1-qualified-public-values.hex").trim(),
+        )
+        .expect("public values");
+        assert!(reference(&proof, &public_values));
+        assert!(sp1_groth16_accepts(&proof, &public_values, VKEY));
+        // Most significant byte of A.y, B.y1 and C.y: arkworks treats bits 7 and 6 as flags.
+        for byte in [132usize, 228, 324] {
+            for mask in [0x80u8, 0x40, 0xc0] {
+                let mut changed = proof.clone();
+                changed[byte] |= mask;
+                assert!(!reference(&changed, &public_values), "{byte} {mask:#x}");
+                assert!(!sp1_groth16_accepts(&changed, &public_values, VKEY), "{byte} {mask:#x}");
+            }
+        }
+        for range in [100..164usize, 164..292, 292..356] {
+            let mut changed = proof.clone();
+            changed[range].fill(0);
+            assert!(!reference(&changed, &public_values));
+            assert!(!sp1_groth16_accepts(&changed, &public_values, VKEY));
+        }
     }
 }
