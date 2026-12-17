@@ -1,0 +1,42 @@
+name: market-policy-replay-findings
+
+# Runs only on pushes to this one branch of the fork. No secrets are used.
+on:
+  push:
+    branches: ["ci/market-policy-replay-findings"]
+
+permissions:
+  contents: read
+
+env:
+  BASE: 8df902e9c1a1bbdfd8d298290a5a68b0d1153a1c
+  CARGO_TERM_COLOR: never
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: The test commit adds one file to the base; this workflow is the only later change
+        run: |
+          git log -3 --format='%H %s'
+          git diff --stat "$BASE" HEAD~1
+          git diff --name-only HEAD~1 HEAD
+      - name: No caller of the replay outside market_policy.rs at the base
+        run: |
+          for symbol in replay_evm_venue_evidence VenueEvidenceReplayConfig quote_cost_to_reach_price_usd_e8; do
+            echo "== git grep -n -I $symbol $BASE -- . ':!crates/execution/src/market_policy.rs'"
+            if git grep -n -I "$symbol" "$BASE" -- . ':!crates/execution/src/market_policy.rs'; then echo "unexpected match"; exit 1; else echo "(no match)"; fi
+          done
+          echo "== git grep -n -I slippage_limit_bps $BASE -- . ':!crates/execution/src/market_policy.rs'"
+          git grep -n -I slippage_limit_bps "$BASE" -- . ':!crates/execution/src/market_policy.rs'
+      - name: Toolchain (rust-toolchain.toml pins 1.95.0)
+        run: rustc --version && cargo --version
+      - name: The three characterization tests
+        run: |
+          cargo test --locked -p postfiat-execution --test market_policy_replay_findings 2>&1 | tee out.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -E "^test result: ok\. 3 passed; 0 failed" out.txt
