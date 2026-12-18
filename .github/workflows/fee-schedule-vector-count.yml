@@ -1,0 +1,53 @@
+name: fee-schedule-vector-count
+
+# Runs only on pushes to these two branches of the fork. No secrets are used.
+# ...-unfixed: base + the spec-count check alone (the spec still says 18): the test must fail at the check.
+# ...-fixed:   the PR commit (the check + the five-line spec fix): the test must pass, Lean oracle included.
+on:
+  push:
+    branches: ["ci/fee-schedule-vector-count-unfixed", "ci/fee-schedule-vector-count-fixed"]
+
+permissions:
+  contents: read
+
+env:
+  BASE: 42300fb44c0d43daab14cf15c049b11df18eb5e3
+  CARGO_TERM_COLOR: never
+
+jobs:
+  conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Commits on top of the base and the files they change
+        run: |
+          git log --format='%H %s' "$BASE"..HEAD
+          git diff --stat "$BASE" HEAD
+      - name: Stated vector counts in the spec at this commit
+        run: grep -n -E '[0-9]+ (canonical |floor |canonical floor )?vectors|[0-9]+ Rust fee and unit pairs' docs/specs/fee-schedule-v1.md
+      - name: Install pinned Lean for the differential trace checker (as rust-ci.yml does)
+        run: |
+          cd "$RUNNER_TEMP"
+          archive=lean-4.20.0-linux.tar.zst
+          curl --fail --location --proto '=https' --tlsv1.2 -sS -o "$archive" \
+            "https://github.com/leanprover/lean4/releases/download/v4.20.0/$archive"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean-release.sha256"
+          tar --zstd -xf "$archive"
+          echo "$RUNNER_TEMP/lean-4.20.0-linux/bin" >> "$GITHUB_PATH"
+      - name: Toolchain (rust-toolchain.toml pins 1.95.0)
+        run: |
+          rustc --version && cargo --version && lake --version
+          rustup component add rustfmt
+      - name: rustfmt check of the test file (repository rustfmt.toml)
+        run: rustfmt --edition 2021 --check crates/execution/tests/lean_fee_schedule_v1_conformance.rs
+      - name: The fee-schedule-v1 conformance test
+        run: |
+          set +e
+          cargo test --locked -p postfiat-execution --test lean_fee_schedule_v1_conformance -- --nocapture 2>&1 | tee out.txt
+          status="${PIPESTATUS[0]}"
+          echo "TEST_EXIT=$status"
+          grep -n -E 'states a vector count other than|differential oracle passed|^test result' out.txt
+          exit "$status"
