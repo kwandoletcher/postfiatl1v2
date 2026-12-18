@@ -242,17 +242,21 @@ fn fee_schedule_v1_rust_trace_matches_lean() {
 
 /// Every (line, count) where the spec states how many vectors this test
 /// compares: a number followed within three words by `vectors`, or followed by
-/// `Rust fee and unit pairs`.
+/// `Rust fee and unit pairs`. Markdown emphasis and punctuation around a word
+/// are not part of it, so `**18**` reads as 18 and `vectors.` as `vectors`.
 fn stated_vector_counts(spec: &str) -> Vec<(usize, usize)> {
     let mut stated = Vec::new();
     for (line, text) in spec.lines().enumerate() {
-        let words: Vec<&str> = text.split_whitespace().collect();
+        let words: Vec<&str> = text
+            .split_whitespace()
+            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+            .collect();
         for (i, word) in words.iter().enumerate() {
             let Ok(count) = word.parse::<usize>() else {
                 continue;
             };
             let next = &words[i + 1..];
-            if next.iter().take(3).any(|w| w.starts_with("vectors"))
+            if next.iter().take(3).any(|&w| w == "vectors")
                 || next.starts_with(&["Rust", "fee", "and", "unit", "pairs"])
             {
                 stated.push((line + 1, count));
