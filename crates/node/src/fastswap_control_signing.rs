@@ -1417,4 +1417,103 @@ mod tests {
             .join("validator-0-epoch1-activate_committee-2.json")
             .exists());
     }
+
+    // Review fork only (not part of PR #797): prints the payload bytes, vote
+    // count and fee for each filing the PR signs through
+    // `fastlane_submission_fee_sign`, and checks the fee against the
+    // fee-schedule-v1 Section 3.4 formula 1 + ceil(bytes / 512) + 16 * V + 10.
+    fn review_797_report(
+        fx: &Fixture,
+        label: &str,
+        operation: postfiat_types::FastLanePrimaryOperationV1,
+        height: u64,
+    ) {
+        let store = NodeStore::new(&fx.root);
+        let mut ledger = store.read_ledger().unwrap();
+        let mut transaction = postfiat_types::FastLanePrimaryTransactionV1 { operation };
+        let votes = match &transaction.operation {
+            postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint { certificate, .. } => {
+                certificate.votes.len()
+            }
+            postfiat_types::FastLanePrimaryOperationV1::Control { certificate, .. } => {
+                let nested = match &certificate.action {
+                    postfiat_types::FastLaneControlActionV1::ActivateCommittee {
+                        final_checkpoint,
+                        ..
+                    } => final_checkpoint.votes.len(),
+                    _ => 0,
+                };
+                certificate.votes.len() + nested
+            }
+            _ => unreachable!("review covers the filings the PR signs"),
+        } as u64;
+        let fee = sponsor(fx, &mut transaction);
+        let bytes = serde_json::to_vec(&transaction).unwrap().len() as u64;
+        let formula = 1 + bytes.div_ceil(512) + 16 * votes + 10;
+        let receipt = crate::execution_actions::execute_fastlane_primary_for_chain(
+            &store.read_genesis().unwrap(),
+            &mut ledger,
+            &transaction,
+            height,
+        );
+        println!(
+            "REVIEW797 {label} bytes={bytes} votes={votes} signed_fee={fee} formula={formula} \
+             minimum_fee={} fee_burned={} accepted={}",
+            receipt.minimum_fee, receipt.fee_burned, receipt.accepted
+        );
+        assert!(receipt.accepted, "{receipt:?}");
+        assert_eq!(fee, formula);
+        assert_eq!((receipt.minimum_fee, receipt.fee_burned), (fee, fee));
+        store.write_ledger(&ledger).unwrap();
+    }
+
+    #[test]
+    fn review_797_anchor_and_activate_committee_fees() {
+        let fx = fixture("review-797-rotation");
+        let certificate = drained_checkpoint_certificate(&fx);
+        review_797_report(
+            &fx,
+            "AnchorCheckpoint",
+            postfiat_types::FastLanePrimaryOperationV1::AnchorCheckpoint {
+                submission_fee: None,
+                certificate,
+            },
+            1,
+        );
+        let (_epoch2, root) = registry_root(&fx);
+        let control = prepare_activation(&fx, 2, &root).unwrap();
+        let votes = (0..5)
+            .map(|index| sign(&fx, &control, &format!("validator-{index}")).unwrap())
+            .collect::<Vec<_>>();
+        let certificate = assemble(&fx, &control, votes).unwrap();
+        review_797_report(
+            &fx,
+            "Control(ActivateCommittee)",
+            postfiat_types::FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
+                certificate,
+            },
+            1,
+        );
+    }
+
+    #[test]
+    fn review_797_stop_prepare_fee() {
+        let fx = fixture("review-797-stop-prepare");
+        add_policy_and_tip(&fx, 7);
+        let control = prepare_stop(&fx, 1).unwrap();
+        let votes = (0..5)
+            .map(|index| sign(&fx, &control, &format!("validator-{index}")).unwrap())
+            .collect::<Vec<_>>();
+        let certificate = assemble(&fx, &control, votes).unwrap();
+        review_797_report(
+            &fx,
+            "Control(StopPrepare)",
+            postfiat_types::FastLanePrimaryOperationV1::Control {
+                submission_fee: None,
+                certificate,
+            },
+            7,
+        );
+    }
 }
