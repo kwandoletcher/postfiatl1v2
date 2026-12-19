@@ -1,0 +1,125 @@
+name: review-832-bmnrc-reading
+# Review of postfiatorg/postfiatl1v2 PR #832 at fd4a1ead. The tests run in a separate checkout of
+# fd4a1ead itself (pr/), which holds no file from this branch. Each step fails unless its name holds.
+on:
+  push:
+    branches: [ci/review-832-bmnrc-reading]
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      HEAD_SHA: fd4a1ead5b7d8bb339680f8cc50b39b83f15da75
+      BASE_SHA: 73e34bebbc17c9bea4621129bb97e158ed1d95f4
+    steps:
+      - name: Check out postfiatorg/postfiatl1v2 at fd4a1ead5b7d8bb339680f8cc50b39b83f15da75 into pr/
+        uses: actions/checkout@v4
+        with:
+          repository: postfiatorg/postfiatl1v2
+          ref: fd4a1ead5b7d8bb339680f8cc50b39b83f15da75
+          path: pr
+          persist-credentials: false
+
+      - name: pr/ HEAD is fd4a1ead5b7d8bb339680f8cc50b39b83f15da75 and holds no review workflow (fails otherwise)
+        run: |
+          set -eu
+          h=$(git -C pr rev-parse HEAD)
+          echo "REVIEW832 pr_head=$h $(python3 --version 2>&1)"
+          test "$h" = "$HEAD_SHA"
+          test ! -e pr/.github/workflows/review-832-bmnrc-reading.yml
+
+      - name: The test namespace has no network, a TCP connect to 140.82.112.3:443 fails (fails if it connects)
+        run: |
+          if sudo unshare -n python3 -c "import socket; socket.create_connection(('140.82.112.3', 443), 5)"; then
+            echo "REVIEW832 network=reachable"; exit 1
+          fi
+          echo "REVIEW832 network=none"
+
+      - name: test_nav_issuer and test_r14_limits pass with no network, Ran 12 tests and OK (fails otherwise)
+        working-directory: pr/ops/b24-live
+        run: |
+          set -o pipefail
+          sudo unshare -n env -i PATH=/usr/bin:/bin HOME=/tmp/r832 python3 -B -m unittest -v test_nav_issuer test_r14_limits 2>&1 | tee /tmp/unit.txt
+          grep -E -x "Ran 12 tests in [0-9.]+s" /tmp/unit.txt
+          grep -x "OK" /tmp/unit.txt
+          echo "REVIEW832 unit $(grep -E -x 'Ran [0-9]+ tests in [0-9.]+s' /tmp/unit.txt) $(tail -1 /tmp/unit.txt)"
+
+      - name: test_daily does not import with the system Python alone, No module named 'web3' (fails otherwise)
+        working-directory: pr/ops/b24-live
+        run: |
+          set +e
+          sudo unshare -n env -i PATH=/usr/bin:/bin HOME=/tmp/r832 python3 -B -m unittest test_daily > /tmp/daily.txt 2>&1
+          echo "REVIEW832 test_daily exit=$? $(grep -m1 -o "ModuleNotFoundError: No module named '[a-z0-9_.]*'" /tmp/daily.txt)"
+          grep -q "ModuleNotFoundError: No module named 'web3'" /tmp/daily.txt
+
+      - name: PR body L15 time 00:59:59.243 UTC on the L13 date 19 December 2026 plus the L82 age 60898342 ms is 2026-12-19T17:54:57.585Z (fails otherwise)
+        run: |
+          curl -sf https://api.github.com/repos/postfiatorg/postfiatl1v2/pulls/832 -o /tmp/pr.json
+          python3 - <<'EOF'
+          import hashlib, json, re
+          from datetime import datetime, timedelta, timezone
+          from zoneinfo import ZoneInfo
+          body = json.load(open("/tmp/pr.json"))["body"]
+          L = body.split("\n")
+          print("REVIEW832 body_sha256", hashlib.sha256(body.encode()).hexdigest())
+          for n in (13, 15, 82, 83):
+              print(f"REVIEW832 body L{n}", L[n - 1][-120:] if n == 15 else L[n - 1])
+          d = datetime.strptime(re.search(r"Live result on (\d+ \w+ \d{4}) UTC", L[12]).group(1), "%d %B %Y")
+          h, m, s = re.search(r"BMNRon timestamp of (\d\d):(\d\d):(\d\d\.\d{3}) UTC", L[14]).groups()
+          age_ms, limit_s = map(int, re.fullmatch(r"Felix age_ms (\d+) limit_s (\d+)", L[81]).groups())
+          price = datetime(d.year, d.month, d.day, int(h), int(m), tzinfo=timezone.utc) + timedelta(seconds=float(s))
+          check = price + timedelta(milliseconds=age_ms)
+          et = ZoneInfo("America/New_York")
+          print("REVIEW832 price", price.isoformat(timespec="milliseconds"), price.astimezone(et).strftime("%a %Y-%m-%d %H:%M:%S.%f")[:-3], price.astimezone(et).strftime("%z"))
+          print("REVIEW832 check", check.isoformat(timespec="milliseconds"), check.astimezone(et).strftime("%a %Y-%m-%d %H:%M:%S.%f")[:-3], "age_s", age_ms / 1000, "limit_s", limit_s)
+          assert check.isoformat(timespec="milliseconds") == "2026-12-19T17:54:57.585+00:00"
+          assert age_ms / 1000 > limit_s == 120
+          EOF
+
+      - name: "No line PR #832 adds (73e34beb to fd4a1ead) references market status (fails if one does)"
+        working-directory: pr
+        run: |
+          set -eu
+          git fetch -q --depth=1 https://github.com/postfiatorg/postfiatl1v2.git "$BASE_SHA"
+          git diff --stat "$BASE_SHA" "$HEAD_SHA" | tail -1
+          n=$(git diff "$BASE_SHA" "$HEAD_SHA" | grep -E '^\+' | grep -v -c '^+++ ' || true)
+          m=$(git diff "$BASE_SHA" "$HEAD_SHA" | grep -E '^\+' | grep -v '^+++ ' | grep -c -i -E 'market/status|market_status' || true)
+          echo "REVIEW832 added_lines=$n market_status_refs=$m"
+          test "$m" = 0
+
+      - name: bmnrc_reading.py reads one Felix route, /v1/market/prices/BMNRon at L77, and max_price_age_seconds only at L83 and L86 (fails otherwise)
+        working-directory: pr
+        run: |
+          set -eu
+          f=ops/b24-live/bmnrc_reading.py
+          grep -n '/v1/market/' $f | tee /tmp/routes.txt
+          test "$(cut -d: -f1 /tmp/routes.txt | paste -sd,)" = 77
+          git grep -n max_price_age_seconds | tee /tmp/age.txt
+          test "$(cut -d: -f1,2 /tmp/age.txt | paste -sd,)" = "$f:83,$f:86"
+          echo "REVIEW832 routes=L77 max_price_age_seconds=L83,L86"
+
+      - name: The refusal text "stale or future token price" is in no file of fd4a1ead (fails if git grep finds it)
+        working-directory: pr
+        run: |
+          if git grep -n "stale or future token price"; then exit 1; fi
+          echo "REVIEW832 refusal_text_in_repo=0"
+
+      - name: No test file of fd4a1ead names bmnrc_reading, price_check, max_price_age_seconds, price_row or BMNRon (fails if git grep finds one)
+        working-directory: pr
+        run: |
+          if git grep -n -E 'bmnrc_reading|price_check|max_price_age_seconds|price_row|BMNRon' -- '*test*.py'; then exit 1; fi
+          echo "REVIEW832 price_age_test_refs=0 test_files=$(git ls-files '*test*.py' | wc -l)"
+
+      - name: Refusal code and tests sit at the cited lines, nav_issuer.py L109 L207 L302 and test_nav_issuer.py L58 L69 L121 (fails otherwise)
+        working-directory: pr/ops/b24-live
+        run: |
+          set -eu
+          sed -n '109p' nav_issuer.py | grep -F '"halted or ambiguous NAV"'
+          sed -n '207p' nav_issuer.py | grep -F '"outstanding intent, reconcile before retry"'
+          sed -n '302p' nav_issuer.py | grep -F '"unexpected epoch"'
+          sed -n '58p' test_nav_issuer.py | grep -F 'def test_unresolved_intent_blocks_repeat_even_without_reply'
+          sed -n '69p' test_nav_issuer.py | grep -F 'def test_conflicting_active_profile_or_halt'
+          sed -n '121p' test_nav_issuer.py | grep -F 'def test_old_packet_blocks_the_next_submission'
+          echo "REVIEW832 refusal_lines=ok"
