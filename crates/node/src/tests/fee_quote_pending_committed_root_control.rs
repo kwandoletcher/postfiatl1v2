@@ -362,3 +362,90 @@ fn a_root_control_for_another_epoch_behind_a_committed_appointment_still_fails_t
         "{refused}"
     );
 }
+
+// Review of PR #826 (test-only, appended). The same fixture as the tests above:
+// the root account's committed everyday-key appointment is still listed. Each of
+// the four quotes for the other account is printed, then compared with its quote
+// after cleanup, as the PR's escrow tests do.
+impl Fixture {
+    fn review826_nft(&self, source: &str) -> io::Result<NftFeeQuoteReport> {
+        nft_fee_quote(NftFeeQuoteOptions {
+            data_dir: self.dir.path().into(),
+            source: source.to_string(),
+            operation_json: serde_json::json!({
+                "operation": "nft_mint",
+                "issuer": source,
+                "collection_id": "committed-listed",
+                "serial": 1,
+                "owner": source,
+                "metadata_hash": "ab".repeat(32)
+            })
+            .to_string(),
+            sequence: None,
+        })
+    }
+
+    fn review826_offer(&self, source: &str) -> io::Result<OfferFeeQuoteReport> {
+        offer_fee_quote(OfferFeeQuoteOptions {
+            data_dir: self.dir.path().into(),
+            source: source.to_string(),
+            operation_json: serde_json::to_string(&OfferTransactionOperation::OfferCreate(
+                OfferCreateOperation {
+                    owner: source.to_string(),
+                    taker_gets_asset_id: postfiat_execution::NATIVE_PFT_ESCROW_ASSET_ID
+                        .to_string(),
+                    taker_gets_amount: 1,
+                    taker_pays_asset_id: "cd".repeat(48),
+                    taker_pays_amount: 1,
+                    expiration_height: 0,
+                },
+            ))
+            .unwrap(),
+            sequence: None,
+        })
+    }
+
+    fn review826_asset(&self, source: &str) -> io::Result<AssetFeeQuoteReport> {
+        asset_fee_quote(AssetFeeQuoteOptions {
+            data_dir: self.dir.path().into(),
+            source: source.to_string(),
+            operation_json: serde_json::to_string(&AssetTransactionOperation::AssetCreate(
+                AssetCreateOperation {
+                    issuer: source.to_string(),
+                    code: "CML".to_string(),
+                    version: 1,
+                    precision: 0,
+                    display_name: "committed listed".to_string(),
+                    max_supply: Some(10),
+                    requires_authorization: false,
+                    freeze_enabled: false,
+                    clawback_enabled: false,
+                },
+            ))
+            .unwrap(),
+            sequence: None,
+        })
+    }
+}
+
+#[test]
+fn review826_four_quotes_while_a_committed_appointment_is_still_listed() {
+    let f = setup();
+    f.commit_control(&f.appointment);
+    assert_eq!(f.store().read_mempool().unwrap().len(), 1);
+    let scheme = format!("{:?}", f.genesis.account_signature_scheme(false));
+    let e = f.escrow(&f.other).expect("escrow quote during");
+    let n = f.review826_nft(&f.other).expect("nft quote during");
+    let o = f.review826_offer(&f.other).expect("offer quote during");
+    let a = f.review826_asset(&f.other).expect("asset quote during");
+    println!("REVIEW826 fixture=root_control quote=escrow scheme={scheme} v1={} min={} base={} state={} bytes={}", e.fee_schedule_v1_active, e.minimum_fee, e.base_escrow_fee, e.state_expansion_fee, e.escrow_weight_bytes);
+    println!("REVIEW826 fixture=root_control quote=nft scheme={scheme} v1={} min={} base={} state={} bytes={}", n.fee_schedule_v1_active, n.minimum_fee, n.base_nft_fee, n.state_expansion_fee, n.nft_weight_bytes);
+    println!("REVIEW826 fixture=root_control quote=offer scheme={scheme} v1={} min={} base={} state={} match={} bytes={}", o.fee_schedule_v1_active, o.minimum_fee, o.base_offer_fee, o.state_expansion_fee, o.match_fee, o.offer_weight_bytes);
+    println!("REVIEW826 fixture=root_control quote=asset scheme={scheme} v1={} min={} base={} state={} bytes={}", a.fee_schedule_v1_active, a.minimum_fee, a.base_asset_fee, a.state_expansion_fee, a.asset_weight_bytes);
+    assert_eq!(prune_unexecutable_mempool_entries(f.dir.path()).unwrap(), 1);
+    assert_eq!(e, f.escrow(&f.other).expect("escrow after cleanup"));
+    assert_eq!(n, f.review826_nft(&f.other).expect("nft after cleanup"));
+    assert_eq!(o, f.review826_offer(&f.other).expect("offer after cleanup"));
+    assert_eq!(a, f.review826_asset(&f.other).expect("asset after cleanup"));
+    println!("REVIEW826 fixture=root_control during_equals_after_cleanup=escrow,nft,offer,asset");
+}

@@ -322,3 +322,93 @@ fn asset_fee_quote_works_while_a_committed_payment_is_still_listed() {
     assert_eq!(prune_unexecutable_mempool_entries(&f.data_dir).unwrap(), 1);
     assert_eq!(during, f.asset(OTHER).expect("quote after cleanup"));
 }
+
+// Review of PR #826 (test-only, appended). Prints the four quotes for OTHER in the
+// committed-payment fixture, and adds the committed memo payment (payment_v2)
+// case for all four quotes, built as the memo test above builds it. Each quote is
+// compared with its quote after cleanup.
+fn review826_print(fixture: &str, f: &Fixture) -> (EscrowFeeQuoteReport, NftFeeQuoteReport, OfferFeeQuoteReport, AssetFeeQuoteReport) {
+    let genesis = f.store().read_genesis().unwrap();
+    let scheme = format!("{:?}", genesis.account_signature_scheme(false));
+    let e = f.escrow(OTHER).expect("escrow quote during");
+    let n = f.nft(OTHER).expect("nft quote during");
+    let o = f.offer(OTHER).expect("offer quote during");
+    let a = f.asset(OTHER).expect("asset quote during");
+    println!("REVIEW826 fixture={fixture} quote=escrow scheme={scheme} v1={} min={} base={} state={} bytes={}", e.fee_schedule_v1_active, e.minimum_fee, e.base_escrow_fee, e.state_expansion_fee, e.escrow_weight_bytes);
+    println!("REVIEW826 fixture={fixture} quote=nft scheme={scheme} v1={} min={} base={} state={} bytes={}", n.fee_schedule_v1_active, n.minimum_fee, n.base_nft_fee, n.state_expansion_fee, n.nft_weight_bytes);
+    println!("REVIEW826 fixture={fixture} quote=offer scheme={scheme} v1={} min={} base={} state={} match={} bytes={}", o.fee_schedule_v1_active, o.minimum_fee, o.base_offer_fee, o.state_expansion_fee, o.match_fee, o.offer_weight_bytes);
+    println!("REVIEW826 fixture={fixture} quote=asset scheme={scheme} v1={} min={} base={} state={} bytes={}", a.fee_schedule_v1_active, a.minimum_fee, a.base_asset_fee, a.state_expansion_fee, a.asset_weight_bytes);
+    (e, n, o, a)
+}
+
+#[test]
+fn review826_four_quotes_while_a_committed_payment_is_still_listed() {
+    let f = setup("review826-committed-payment", 1);
+    f.commit_first(1);
+    let (e, n, o, a) = review826_print("payment", &f);
+    assert_eq!(prune_unexecutable_mempool_entries(&f.data_dir).unwrap(), 1);
+    assert_eq!(e, f.escrow(OTHER).expect("escrow after cleanup"));
+    assert_eq!(n, f.nft(OTHER).expect("nft after cleanup"));
+    assert_eq!(o, f.offer(OTHER).expect("offer after cleanup"));
+    assert_eq!(a, f.asset(OTHER).expect("asset after cleanup"));
+    println!("REVIEW826 fixture=payment during_equals_after_cleanup=escrow,nft,offer,asset");
+}
+
+#[test]
+fn review826_four_quotes_while_a_committed_memo_payment_is_still_listed() {
+    let f = setup("review826-committed-memo-payment", 0);
+    let genesis = f.store().read_genesis().unwrap();
+    let key = read_transfer_key_file(&f.data_dir, None).unwrap();
+    let quote = transfer_fee_quote(TransferFeeQuoteOptions {
+        data_dir: f.data_dir.clone(),
+        from: f.faucet.clone(),
+        to: SINK.to_string(),
+        amount: 1_000,
+        sequence: None,
+        memo_type: Some("74616700".to_string()),
+        memo_format: Some(String::new()),
+        memo_data: Some("2a".to_string()),
+    })
+    .unwrap();
+    let unsigned = UnsignedPaymentV2 {
+        everyday_intent: None,
+        chain_id: genesis.chain_id.clone(),
+        genesis_hash: genesis_hash(&genesis),
+        protocol_version: genesis.protocol_version,
+        address_namespace: postfiat_types::ADDRESS_NAMESPACE.to_string(),
+        transaction_kind: PAYMENT_V2_TRANSACTION_KIND.to_string(),
+        signature_algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        from: f.faucet.clone(),
+        to: SINK.to_string(),
+        amount: 1_000,
+        fee: quote.minimum_fee,
+        sequence: quote.sequence,
+        memos: vec![PaymentMemo {
+            memo_type: "74616700".to_string(),
+            memo_format: String::new(),
+            memo_data: "2a".to_string(),
+        }],
+    };
+    let private_key = hex_to_bytes(&key.private_key_hex).unwrap();
+    let signature = ml_dsa_65_sign(&private_key, &unsigned.signing_bytes()).unwrap();
+    let payment = SignedPaymentV2 {
+        unsigned,
+        algorithm_id: ML_DSA_65_ALGORITHM.to_string(),
+        public_key_hex: key.public_key_hex.clone(),
+        signature_hex: bytes_to_hex(&signature),
+    };
+    submit_signed_payment_v2_json_to_mempool(SignedPaymentV2JsonSubmitOptions {
+        data_dir: f.data_dir.clone(),
+        signed_payment_v2_json: serde_json::to_string(&payment).unwrap(),
+    })
+    .expect("memo payment admitted");
+    f.commit_first(1);
+    assert_eq!(f.store().read_mempool().unwrap().pending_payment_v2.len(), 1);
+    let (e, n, o, a) = review826_print("memo_payment", &f);
+    assert_eq!(prune_unexecutable_mempool_entries(&f.data_dir).unwrap(), 1);
+    assert_eq!(e, f.escrow(OTHER).expect("escrow after cleanup"));
+    assert_eq!(n, f.nft(OTHER).expect("nft after cleanup"));
+    assert_eq!(o, f.offer(OTHER).expect("offer after cleanup"));
+    assert_eq!(a, f.asset(OTHER).expect("asset after cleanup"));
+    println!("REVIEW826 fixture=memo_payment during_equals_after_cleanup=escrow,nft,offer,asset");
+}
