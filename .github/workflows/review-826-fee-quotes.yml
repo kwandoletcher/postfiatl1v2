@@ -1,7 +1,7 @@
 name: review-826-fee-quotes
 # Review of postfiatorg/postfiatl1v2 PR #826 (head 976fd841, base 276b64cb). Runs only on pushes to this fork branch;
 # no secrets. The branch is the PR head, then one test-only commit (additions only, at the end of the PR's two test
-# files) and this workflow. The PR's thirteen tests run in separate checkouts of the upstream repository: at the head
+# files), this workflow, and a workflow-only fix (c3). The PR's thirteen tests run in separate checkouts of the upstream repository: at the head
 # (pr/, untouched) and at the base with only the PR's test files added (base/). Each step fails unless its name holds.
 on:
   push:
@@ -34,15 +34,15 @@ jobs:
           h=$(git -C pr rev-parse HEAD); echo "REVIEW826 pr_head=$h"
           test "$h" = "$PR_HEAD"
           ! grep -n review826 pr/crates/node/src/tests/fee_quote_pending_committed_payment.rs pr/crates/node/src/tests/fee_quote_pending_committed_root_control.rs
-      - name: Branch = PR head 976fd841 + one test-only commit (additions only, the PR's two test files) + this workflow (fails otherwise)
+      - name: Branch = PR head 976fd841 + c1 test-only (additions only, the PR's two test files) + c2 workflow + c3 workflow fix (fails otherwise)
         run: |
           set -eu
           git log --format='%H %s' "$PR_HEAD"..HEAD
-          test "$(git rev-parse HEAD~2)" = "$PR_HEAD"
-          test "$(git diff --name-only "$PR_HEAD" HEAD~1 | tr '\n' ' ')" = "crates/node/src/tests/fee_quote_pending_committed_payment.rs crates/node/src/tests/fee_quote_pending_committed_root_control.rs "
-          git diff --numstat "$PR_HEAD" HEAD~1
-          test "$(git diff --numstat "$PR_HEAD" HEAD~1 | cut -f2 | sort -u)" = "0"
-          test "$(git diff --name-only HEAD~1 HEAD)" = ".github/workflows/review-826-fee-quotes.yml"
+          test "$(git rev-parse HEAD~3)" = "$PR_HEAD"
+          test "$(git diff --name-only "$PR_HEAD" HEAD~2 | tr '\n' ' ')" = "crates/node/src/tests/fee_quote_pending_committed_payment.rs crates/node/src/tests/fee_quote_pending_committed_root_control.rs "
+          git diff --numstat "$PR_HEAD" HEAD~2
+          test "$(git diff --numstat "$PR_HEAD" HEAD~2 | cut -f2 | sort -u)" = "0"
+          test "$(git diff --name-only HEAD~2 HEAD)" = ".github/workflows/review-826-fee-quotes.yml"
       - name: Toolchain (rust-toolchain.toml pins 1.95.0)
         working-directory: pr
         run: rustc --version && cargo --version
@@ -53,11 +53,11 @@ jobs:
           CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo test --locked -p postfiat-node --features new-devnet-accounts --lib -- fee_quote_pending_committed 2>&1 | tee "$RUNNER_TEMP/head.txt"
           grep -E "^test tests::fee_quote_pending_committed_.* (ok|FAILED)$" "$RUNNER_TEMP/head.txt" | sort
           grep "^test result: ok. 13 passed; 0 failed;" "$RUNNER_TEMP/head.txt"
-      - name: "Review tests on the branch: 3 passed; NFT, offer and asset quotes equal their after-cleanup quotes with a committed memo payment and a committed root control listed (fails otherwise)"
+      - name: "Review tests on the branch, built in their own target directory: 3 passed, 0 failed, 1366 filtered out; NFT, offer and asset quotes equal their after-cleanup quotes with a committed memo payment and a committed root control listed (fails otherwise)"
         run: |
           set -o pipefail
-          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo test --locked -p postfiat-node --features new-devnet-accounts --lib -- review826 --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/review.txt"
-          grep "^test result: ok. 3 passed; 0 failed;" "$RUNNER_TEMP/review.txt"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target-branch" cargo test --locked -p postfiat-node --features new-devnet-accounts --lib -- review826 --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/review.txt"
+          grep -E "^test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1366 filtered out;" "$RUNNER_TEMP/review.txt"
           grep -o "REVIEW826 fixture=.*" "$RUNNER_TEMP/review.txt" | tee "$RUNNER_TEMP/review826.txt"
           test "$(grep -c ' quote=' "$RUNNER_TEMP/review826.txt")" = 12
           test "$(grep -c 'during_equals_after_cleanup=escrow,nft,offer,asset' "$RUNNER_TEMP/review826.txt")" = 3
