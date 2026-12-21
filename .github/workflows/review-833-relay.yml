@@ -1,0 +1,52 @@
+name: review-833-relay
+on:
+  push:
+    branches: [ci/review-833-relay]
+permissions:
+  contents: read
+env:
+  PR_HEAD: 6c595c0814402f7c653e3f3239868d08a9665462
+jobs:
+  head:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Check out postfiatorg/postfiatl1v2 at 6c595c0814402f7c653e3f3239868d08a9665462 into pr/
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: postfiatorg/postfiatl1v2
+          ref: 6c595c0814402f7c653e3f3239868d08a9665462
+          path: pr
+          persist-credentials: false
+      - name: pr/ HEAD is 6c595c0814402f7c653e3f3239868d08a9665462 (fails otherwise)
+        run: |
+          set -eu
+          h=$(git -C pr rev-parse HEAD); echo "REVIEW833 pr_head=$h"
+          test "$h" = "$PR_HEAD"
+      - name: Branch = PR head 6c595c08 + this workflow file only (fails otherwise)
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD~1)" = "$PR_HEAD"
+          test "$(git diff --name-only "$PR_HEAD" HEAD)" = ".github/workflows/review-833-relay.yml"
+      - name: Install solders 0.28.0 from the PR's ops/sol-live/exit-requirements.lock with --require-hashes (fails otherwise)
+        run: |
+          set -eu
+          python3 --version
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r pr/ops/sol-live/exit-requirements.lock
+          "$RUNNER_TEMP/venv/bin/python" -c "import solders; print('REVIEW833 solders', solders.__version__)"
+      - name: The test namespace has no network, a TCP connect to 140.82.112.3:443 fails (fails if it connects)
+        run: |
+          set -eu
+          ! unshare -rn "$RUNNER_TEMP/venv/bin/python" -c "import socket; socket.create_connection(('140.82.112.3', 443), 3)"
+          echo "REVIEW833 network=none"
+      - name: "PR #833's tests pass with no network: test_sol_testnet_relay and test_relay_service_rc2, Ran 11 tests, OK (fails otherwise)"
+        working-directory: pr/ops/sol-live
+        run: |
+          set -o pipefail
+          unshare -rn "$RUNNER_TEMP/venv/bin/python" -B -m unittest -v test_sol_testnet_relay test_relay_service_rc2 2>&1 | tee "$RUNNER_TEMP/tests.txt"
+          grep -E "^Ran 11 tests in " "$RUNNER_TEMP/tests.txt"
+          grep -E "^OK$" "$RUNNER_TEMP/tests.txt"
+          grep -E " \.\.\. ok$" "$RUNNER_TEMP/tests.txt" | sed 's/^/REVIEW833 /'
