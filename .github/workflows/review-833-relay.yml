@@ -25,11 +25,11 @@ jobs:
           set -eu
           h=$(git -C pr rev-parse HEAD); echo "REVIEW833 pr_head=$h"
           test "$h" = "$PR_HEAD"
-      - name: Branch = PR head 6c595c08 + c1 workflow + c2 workflow fix, this workflow file only (fails otherwise)
+      - name: Branch = PR head 6c595c08 + c1 workflow + c2 workflow fix + c3 trace helper, only these two review files (fails otherwise)
         run: |
           set -eu
-          test "$(git rev-parse HEAD~2)" = "$PR_HEAD"
-          test "$(git diff --name-only "$PR_HEAD" HEAD)" = ".github/workflows/review-833-relay.yml"
+          test "$(git rev-parse HEAD~3)" = "$PR_HEAD"
+          test "$(git diff --name-only "$PR_HEAD" HEAD | tr '\n' ' ')" = ".github/review833/review833_trace.py .github/workflows/review-833-relay.yml "
       - name: Install solders 0.28.0 from the PR's ops/sol-live/exit-requirements.lock with --require-hashes (fails otherwise)
         run: |
           set -eu
@@ -67,3 +67,12 @@ jobs:
           grep -E "^OK$" "$RUNNER_TEMP/tests.txt"
           grep -E " \.\.\. ok$" "$RUNNER_TEMP/tests.txt" | sed 's/^/REVIEW833 /'
           echo "REVIEW833 split test_sol_testnet_relay=$(grep -cE '\(test_sol_testnet_relay\..* \.\.\. ok$' "$RUNNER_TEMP/tests.txt") test_relay_service_rc2=$(grep -cE '\(test_relay_service_rc2\..* \.\.\. ok$' "$RUNNER_TEMP/tests.txt")"
+      - name: "Trace: each raise statement in sol_testnet_relay.py at 6c595c08 is listed covered (a test executed it) or UNTESTED, with no network (fails if a traced test fails)"
+        working-directory: pr/ops/sol-live
+        run: |
+          set -o pipefail
+          cp "$GITHUB_WORKSPACE/.github/review833/review833_trace.py" "$RUNNER_TEMP/review833_trace.py"
+          sha256sum sol_testnet_relay.py test_sol_testnet_relay.py "$RUNNER_TEMP/review833_trace.py" | sed "s|$RUNNER_TEMP/||; s/^/REVIEW833 sha256 /"
+          sudo unshare -n env -i PATH=/usr/bin:/bin HOME=/tmp/r833 PYTHONPATH="$PWD" "$RUNNER_TEMP/venv/bin/python" -B "$RUNNER_TEMP/review833_trace.py" 2>&1 | tee "$RUNNER_TEMP/trace.txt"
+          grep -E "^REVIEW833 raise_totals " "$RUNNER_TEMP/trace.txt"
+          test "$(grep -c '^REVIEW833 traced .* ok$' "$RUNNER_TEMP/trace.txt")" = 7
