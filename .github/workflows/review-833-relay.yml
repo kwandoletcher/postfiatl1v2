@@ -25,10 +25,10 @@ jobs:
           set -eu
           h=$(git -C pr rev-parse HEAD); echo "REVIEW833 pr_head=$h"
           test "$h" = "$PR_HEAD"
-      - name: Branch = PR head 6c595c08 + this workflow file only (fails otherwise)
+      - name: Branch = PR head 6c595c08 + c1 workflow + c2 workflow fix, this workflow file only (fails otherwise)
         run: |
           set -eu
-          test "$(git rev-parse HEAD~1)" = "$PR_HEAD"
+          test "$(git rev-parse HEAD~2)" = "$PR_HEAD"
           test "$(git diff --name-only "$PR_HEAD" HEAD)" = ".github/workflows/review-833-relay.yml"
       - name: Install solders 0.28.0 from the PR's ops/sol-live/exit-requirements.lock with --require-hashes (fails otherwise)
         run: |
@@ -37,16 +37,33 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r pr/ops/sol-live/exit-requirements.lock
           "$RUNNER_TEMP/venv/bin/python" -c "import solders; print('REVIEW833 solders', solders.__version__)"
-      - name: The test namespace has no network, a TCP connect to 140.82.112.3:443 fails (fails if it connects)
+      - name: "The test namespace has no network: inside sudo unshare -n a connect to 140.82.112.3:443 fails, the same connect outside succeeds (fails otherwise)"
         run: |
           set -eu
-          ! unshare -rn "$RUNNER_TEMP/venv/bin/python" -c "import socket; socket.create_connection(('140.82.112.3', 443), 3)"
-          echo "REVIEW833 network=none"
-      - name: "PR #833's tests pass with no network: test_sol_testnet_relay and test_relay_service_rc2, Ran 11 tests, OK (fails otherwise)"
+          cat > "$RUNNER_TEMP/probe.py" <<'PY'
+          import socket, sys
+          where = sys.argv[1]
+          try:
+              socket.create_connection(("140.82.112.3", 443), 5).close()
+          except OSError as e:
+              print(f"REVIEW833 {where} connect_failed errno={e.errno}")
+              sys.exit(0)
+          print(f"REVIEW833 {where} CONNECTED")
+          sys.exit(1 if where == "inside_netns" else 0)
+          PY
+          out=$(sudo unshare -n "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/probe.py" inside_netns 2>&1) || true
+          echo "$out"
+          echo "$out" | grep -E "^REVIEW833 inside_netns connect_failed errno="
+          "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/probe.py" outside_netns | tee "$RUNNER_TEMP/outside.txt"
+          grep -qx "REVIEW833 outside_netns CONNECTED" "$RUNNER_TEMP/outside.txt"
+          echo "REVIEW833 outside_netns connected"
+      - name: "PR #833's reported tests pass with no network: test_sol_testnet_relay and test_relay_service_rc2, Ran 11 tests, OK (fails otherwise)"
         working-directory: pr/ops/sol-live
         run: |
           set -o pipefail
-          unshare -rn "$RUNNER_TEMP/venv/bin/python" -B -m unittest -v test_sol_testnet_relay test_relay_service_rc2 2>&1 | tee "$RUNNER_TEMP/tests.txt"
+          mkdir -p /tmp/r833
+          sudo unshare -n env -i PATH=/usr/bin:/bin HOME=/tmp/r833 "$RUNNER_TEMP/venv/bin/python" -B -m unittest -v test_sol_testnet_relay test_relay_service_rc2 2>&1 | tee "$RUNNER_TEMP/tests.txt"
           grep -E "^Ran 11 tests in " "$RUNNER_TEMP/tests.txt"
           grep -E "^OK$" "$RUNNER_TEMP/tests.txt"
           grep -E " \.\.\. ok$" "$RUNNER_TEMP/tests.txt" | sed 's/^/REVIEW833 /'
+          echo "REVIEW833 split test_sol_testnet_relay=$(grep -cE '\(test_sol_testnet_relay\..* \.\.\. ok$' "$RUNNER_TEMP/tests.txt") test_relay_service_rc2=$(grep -cE '\(test_relay_service_rc2\..* \.\.\. ok$' "$RUNNER_TEMP/tests.txt")"
