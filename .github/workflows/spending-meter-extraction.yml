@@ -1,0 +1,86 @@
+name: spending-meter-extraction
+on:
+  push:
+    branches: [ci/spending-meter-extraction]
+permissions:
+  contents: read
+env:
+  UPSTREAM: 85c307b1784b60bd532f203ed9c4a4119484ce99
+jobs:
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: formal/lean-extraction/spending-meter
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rust and Lean model are unedited from upstream 85c307b1
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/logs"
+          git fetch --quiet --depth=1 https://github.com/postfiatorg/postfiatl1v2 "$UPSTREAM"
+          git diff --exit-code "$UPSTREAM" HEAD -- ../../../crates ../../lean
+          (cd ../../.. && sha256sum -c formal/lean-extraction/spending-meter/source.sha256) | tee "$RUNNER_TEMP/logs/source.txt"
+      - name: Install Lean
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Fresh translation equals the committed files
+        run: |
+          set -o pipefail
+          ./regenerate.sh | tee "$RUNNER_TEMP/logs/translation.txt"
+      - name: No sorry, axiom or native_decide outside Aeneas's unused template
+        run: |
+          if grep -rnwE 'sorry|admit|axiom|native_decide|unsafe' SpendExtraction SpendExtraction.lean --exclude=FunsExternal_Template.lean; then exit 1; fi
+          if grep -rn 'import SpendExtraction.FunsExternal_Template' SpendExtraction SpendExtraction.lean; then exit 1; fi
+      - name: Download prebuilt Mathlib
+        run: |
+          lake env true
+          mods=$(grep -rhoE '^(public )?(meta )?import (all )?Mathlib[A-Za-z0-9_.]*' .lake/packages/aeneas/backends/lean --include=*.lean | grep -oE 'Mathlib[A-Za-z0-9_.]*' | sort -u)
+          lake exe cache get $mods
+      - name: Every proof compiles
+        run: |
+          set -o pipefail
+          lake build --wfail | tee "$RUNNER_TEMP/logs/build.txt"
+      - name: The proof rejects every altered copy of the Rust
+        run: |
+          set -o pipefail
+          python3 altered_copies.py | tee "$RUNNER_TEMP/logs/copies.txt"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: logs
+          path: ${{ runner.temp }}/logs
+  # One step per claim, read from the logs of the job above.
+  result:
+    needs: proofs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: logs
+          path: logs
+      - name: root_accounts.rs and the Lean model are unedited from upstream 85c307b1
+        run: |
+          cat logs/source.txt
+          test "$(grep -c ': OK$' logs/source.txt)" -eq 2
+      - name: A fresh Charon and Aeneas translation equals the committed Lean files
+        run: |
+          cat logs/translation.txt
+          test "$(grep -c 'is identical to a fresh translation' logs/translation.txt)" -eq 3
+      - name: after_debit matches the model on every input and refuses u128 overflow, 3 standard axioms only
+        run: |
+          grep -F "after_debit_exact' depends on axioms: [propext, Classical.choice, Quot.sound]" logs/build.txt
+      - name: Debits accepted in one window never total more than the limit, 3 standard axioms only
+        run: |
+          grep -F "spending_limit_holds' depends on axioms: [propext, Classical.choice, Quot.sound]" logs/build.txt
+      - name: Unedited Rust, all proofs pass
+        run: |
+          grep -E '^PASS  copy 0:.*all proofs pass$' logs/copies.txt
+      - name: 10 altered copies of after_debit, the proof fails and a debit gets a wrong answer on each
+        run: |
+          grep -E '^PASS  copy ([1-9]|10):.*proof fails at after_debit_exact; .*\] became \[' logs/copies.txt | tee altered.txt
+          test "$(wc -l < altered.txt)" -eq 10
