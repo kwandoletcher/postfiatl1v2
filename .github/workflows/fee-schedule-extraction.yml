@@ -1,0 +1,97 @@
+name: fee-schedule-extraction
+on:
+  push:
+    branches: [ci/fee-schedule-extraction]
+permissions:
+  contents: read
+env:
+  UPSTREAM: 85c307b1784b60bd532f203ed9c4a4119484ce99
+jobs:
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: formal/lean-extraction/fee-schedule-v1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Rust and Lean model are unedited from upstream 85c307b1
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/logs"
+          git fetch --quiet --depth=1 https://github.com/postfiatorg/postfiatl1v2 "$UPSTREAM"
+          git diff --exit-code "$UPSTREAM" HEAD -- ../../../crates ../../lean
+          (cd ../../.. && sha256sum -c formal/lean-extraction/fee-schedule-v1/source.sha256) | tee "$RUNNER_TEMP/logs/source.txt"
+      - name: Install Lean
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Fresh translation equals the committed files
+        run: |
+          set -o pipefail
+          ./regenerate.sh | tee "$RUNNER_TEMP/logs/translation.txt"
+      - name: No sorry, axiom or native_decide outside Aeneas's unused template
+        run: |
+          if grep -rnwE 'sorry|admit|axiom|native_decide|unsafe' FeeExtraction FeeExtraction.lean --exclude=FunsExternal_Template.lean; then exit 1; fi
+          if grep -rn 'import FeeExtraction.FunsExternal_Template' FeeExtraction FeeExtraction.lean; then exit 1; fi
+      - name: Download prebuilt Mathlib
+        run: |
+          lake env true
+          mods=$(grep -rhoE '^(public )?(meta )?import (all )?Mathlib[A-Za-z0-9_.]*' .lake/packages/aeneas/backends/lean --include=*.lean | grep -oE 'Mathlib[A-Za-z0-9_.]*' | sort -u)
+          lake exe cache get $mods
+      - name: Every proof compiles
+        run: |
+          set -o pipefail
+          lake build --wfail | tee "$RUNNER_TEMP/logs/build.txt"
+      - name: The proofs reject every altered copy of the Rust
+        run: |
+          set -o pipefail
+          python3 altered_copies.py | tee "$RUNNER_TEMP/logs/copies.txt"
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: logs
+          path: ${{ runner.temp }}/logs
+  # One step per claim, read from the logs of the job above.
+  result:
+    needs: proofs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: logs
+          path: logs
+      - name: fee_schedule_v1.rs and the Lean model are unedited from upstream 85c307b1
+        run: |
+          cat logs/source.txt
+          test "$(grep -c ': OK$' logs/source.txt)" -eq 3
+      - name: A fresh Charon and Aeneas translation equals the committed Lean files
+        run: |
+          cat logs/translation.txt
+          test "$(grep -c 'is identical to a fresh translation' logs/translation.txt)" -eq 3
+      - name: minimum_fee_v1 equals the model for 17 families and every input, 3 standard axioms only
+        run: |
+          grep -F "minimum_fee_v1_exact' depends on axioms: [propext, Classical.choice, Quot.sound]" logs/build.txt
+      - name: tx_proof_units_v1 equals the model for 17 families and every input, 3 standard axioms only
+        run: |
+          grep -F "tx_proof_units_exact' depends on axioms: [propext, Classical.choice, Quot.sound]" logs/build.txt
+      - name: canonical_state_bytes equals the model for 17 families and every input, 3 standard axioms only
+        run: |
+          grep -F "canonical_state_bytes_exact' depends on axioms: [propext, Classical.choice, Quot.sound]" logs/build.txt
+      - name: Unedited Rust, all proofs pass
+        run: |
+          grep -E '^PASS  copy 0:.*all proofs pass$' logs/copies.txt
+      - name: 15 altered fee rules, the proof fails for exactly the families each change touches
+        run: |
+          grep -E '^PASS  copy ([1-9]|1[0-5]):.*proof fails at minimum_fee_v1_spec for ' logs/copies.txt | tee fee.txt
+          test "$(wc -l < fee.txt)" -eq 15
+      - name: 4 altered copies of rounding, state bytes and overflow, the proof fails on each
+        run: |
+          grep -E '^PASS  copy 1[6-9]:.*proof fails at ' logs/copies.txt | tee arithmetic.txt
+          test "$(wc -l < arithmetic.txt)" -eq 4
+      - name: Altered proof units and an altered constant, the proof fails on each
+        run: |
+          grep -E '^PASS  copy 2[01]:.*proof fails at ' logs/copies.txt | tee rest.txt
+          test "$(wc -l < rest.txt)" -eq 2
