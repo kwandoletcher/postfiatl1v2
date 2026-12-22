@@ -1,0 +1,64 @@
+name: market-policy-extraction
+on:
+  push:
+    branches: [ci/market-policy-extraction]
+permissions:
+  contents: read
+env:
+  UPSTREAM: 85c307b1784b60bd532f203ed9c4a4119484ce99
+defaults:
+  run:
+    working-directory: formal/lean-extraction/market-policy
+jobs:
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: market_policy.rs is byte-identical to upstream 85c307b1, sha256 9103b360
+        run: |
+          git fetch --quiet --depth=1 https://github.com/postfiatorg/postfiatl1v2 "$UPSTREAM"
+          git diff --exit-code "$UPSTREAM" HEAD -- ../../../crates
+          (cd ../../.. && sha256sum -c formal/lean-extraction/market-policy/source.sha256)
+      - name: Install Lean
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Fresh translation equals Generated.lean
+        run: ./regenerate.sh
+      - name: No sorry, axiom or native_decide in the package
+        run: "! grep -rnwE 'sorry|admit|axiom|native_decide|unsafe' MarketPolicy MarketPolicy.lean"
+      - name: Download prebuilt Mathlib
+        run: |
+          lake env true
+          mods=$(grep -rhoE '^(public )?(meta )?import (all )?Mathlib[A-Za-z0-9_.]*' .lake/packages/aeneas/backends/lean --include=*.lean | grep -oE 'Mathlib[A-Za-z0-9_.]*' | sort -u)
+          lake exe cache get $mods
+      - name: All proofs compile, standard axioms only
+        run: |
+          set -o pipefail
+          lake build --wfail | tee "$RUNNER_TEMP/build.txt"
+          test "$(grep -c 'depends on axioms' "$RUNNER_TEMP/build.txt")" -eq 14
+          ! grep 'depends on axioms' "$RUNNER_TEMP/build.txt" | grep -vE '\[(propext|Classical\.choice|Quot\.sound)(, (propext|Classical\.choice|Quot\.sound))*\]'
+      - name: Unedited copy passes
+        run: python3 altered_copies.py 0
+      - name: Copy 1 rejected, vault-safe requirement rounds down
+        run: python3 altered_copies.py 1
+      - name: Copy 2 rejected, ceiling never adds one
+        run: python3 altered_copies.py 2
+      - name: Copy 3 rejected, capacity rounds up
+        run: python3 altered_copies.py 3
+      - name: Copy 4 rejected, backing check is strict
+        run: python3 altered_copies.py 4
+      - name: Copy 5 rejected, capacity ignores liabilities
+        run: python3 altered_copies.py 5
+      - name: Copy 6 rejected, mint cap ignores capacity
+        run: python3 altered_copies.py 6
+      - name: Copy 7 rejected, mint cap ignores cooldown
+        run: python3 altered_copies.py 7
+      - name: Copy 8 rejected, NAV floor rounds up
+        run: python3 altered_copies.py 8
+      - name: Copy 9 rejected, bps limit off by one
+        run: python3 altered_copies.py 9
