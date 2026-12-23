@@ -1,0 +1,100 @@
+name: signer-record
+on:
+  push:
+    branches: [ci/signer-record-pruning]
+permissions:
+  contents: read
+env:
+  UPSTREAM: 804fdb674699c5e39db2355158d9ca9dfe2c9676
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Files that differ from upstream 804fdb67, and upstream's out-of-date source pins
+        run: |
+          set -o pipefail
+          mkdir -p logs
+          git fetch --quiet --depth=1 https://github.com/postfiatorg/postfiatl1v2 "$UPSTREAM"
+          git diff --name-only "$UPSTREAM" HEAD | tee logs/names.txt
+          git show "$UPSTREAM:formal/lean/fastpay-v3/lean-check.toml" | sed -nE 's/^"([^"]+)" = "([0-9a-f]{64})"$/\1 \2/p' > "$RUNNER_TEMP/pins"
+          while read -r file pin; do
+            now="$(git show "$UPSTREAM:$file" 2>/dev/null | sha256sum | cut -d' ' -f1)" || continue
+            if [ "$now" != "$pin" ]; then echo "pin out of date on upstream: $file"; fi
+          done < <(grep '^crates/' "$RUNNER_TEMP/pins") | tee logs/pins.txt
+      - name: Install Rust, Lean and the repository's pinned lean4checker
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh | sh -s -- -y --default-toolchain "$(cat formal/lean/fastpay-v3/lean-toolchain)"
+          export PATH="$HOME/.elan/bin:$PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP"
+          tarball="$(awk '{print $2}' "$GITHUB_WORKSPACE/formal/lean/lean4checker.sha256")"
+          commit="${tarball#lean4checker-}"
+          curl -fsSL -o "$tarball" "https://github.com/leanprover/lean4checker/archive/${commit%.tar.gz}.tar.gz"
+          sha256sum -c "$GITHUB_WORKSPACE/formal/lean/lean4checker.sha256"
+          mkdir lean4checker
+          tar -xzf "$tarball" -C lean4checker --strip-components=1
+          (cd lean4checker && lake build lean4checker)
+          echo "LEAN4CHECKER=$RUNNER_TEMP/lean4checker/.lake/build/bin/lean4checker" >> "$GITHUB_ENV"
+      - name: Ledger tests, and signer record tests with a throwaway size measurement
+        run: |
+          set -o pipefail
+          cargo +1.95.0 test --locked -p postfiat-execution --lib -- fastpay_pruning:: | tee logs/ledger.txt
+          python3 .github/signer-record/measure.py
+          cargo +1.95.0 test --locked -p postfiat-node --lib -- validator_signer_guard::tests::fastpay_rule:: --show-output | tee logs/signer.txt
+      - name: The repository's own proof checker, then axioms and weakened copies
+        run: |
+          set -o pipefail
+          scripts/check-lean-formal-proofs | tee logs/gate.txt
+          (cd formal/lean/fastpay-v3 && lake env lean ../../../.github/signer-record/axioms.lean) | tee logs/axioms.txt
+          python3 .github/signer-record/weakened.py formal/lean/fastpay-v3 | tee logs/weakened.txt
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: logs
+          path: logs
+  # One step per claim, read from the logs of the job above.
+  result:
+    needs: [checks]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: logs
+          path: logs
+      - name: No Rust outside two test files differs from upstream 804fdb67
+        run: |
+          cat logs/names.txt
+          test "$(grep '^crates/' logs/names.txt | tr '\n' ' ')" = "crates/execution/src/fastpay_pruning_tests.rs crates/node/src/validator_signer_guard/tests.rs "
+      - name: Real signer, dropping a closed order's input entry signs a second order for that input, keeping it refuses
+        run: grep -E '^test .*::input_entries_must_outlive_the_recovery_window \.\.\. ok$' logs/signer.txt
+      - name: Real ledger, both certificates verify after the close and settling one voids the other
+        run: grep -E '^test .*::a_second_certificate_after_the_close_voids_a_payable_first_one \.\.\. ok$' logs/ledger.txt
+      - name: Lean, that rule breaks HonestSingleLock with no faulty validator, whatever the margin
+        run: |
+          grep -F "close_pruning_signs_again' depends on axioms: [propext, Classical.choice, Quot.sound]" logs/axioms.txt
+          grep -F "close_pruning_two_certificates' does not depend on any axioms" logs/axioms.txt
+          grep -F "close_pruning_breaks_single_lock' depends on axioms: [propext, Quot.sound]" logs/axioms.txt
+      - name: Lean, keeping each input's reference gives HonestSingleLock and HonestVoteAttestLock
+        run: |
+          grep -F "tombstones_give_both_locks' depends on axioms: [propext, Quot.sound]" logs/axioms.txt
+          grep -F "dropping_retired_keeps_live_claims' depends on axioms: [propext, Classical.choice, Quot.sound]" logs/axioms.txt
+      - name: 4 weakened copies of the safe rule, the proof fails on each
+        run: |
+          cat logs/weakened.txt
+          grep -qE '^PASS  copy 0:.*all proofs pass$' logs/weakened.txt
+          test "$(grep -cE '^PASS  copy [1-4]:.*proof fails at SignerRecord.Sound.act$' logs/weakened.txt)" -eq 4
+      - name: The repository's own proof checker passes, 158 FastPay theorems, only upstream's 3 out-of-date pins reported
+        run: |
+          grep -F 'manifest: exact match, 158 theorems' logs/gate.txt
+          cat logs/pins.txt
+          test "$(wc -l < logs/pins.txt)" -eq 3
+          grep -F 'formal/lean/fastpay-v3: 3/15 modeled source file(s) drifted' logs/gate.txt
+          while read -r line; do grep -F -- "- DRIFTED ${line#*upstream: } " logs/gate.txt; done < logs/pins.txt
+          tail -2 logs/gate.txt
+          if grep -E '^FAIL|FAILED' logs/gate.txt; then exit 1; fi
+      - name: Size of the record for one settled payment, before and after
+        run: grep -E 'SIZE one settled one-input payment' logs/signer.txt

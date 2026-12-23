@@ -1,0 +1,7 @@
+import FastPayV3
+open FastPayV3
+#print axioms close_pruning_signs_again
+#print axioms close_pruning_two_certificates
+#print axioms close_pruning_breaks_single_lock
+#print axioms tombstones_give_both_locks
+#print axioms dropping_retired_keeps_live_claims
