@@ -1,0 +1,90 @@
+name: message-readers
+on:
+  push:
+    branches: [ci/message-readers]
+permissions:
+  contents: read
+env:
+  UPSTREAM: 81ce9a9f
+defaults:
+  run:
+    shell: bash
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - name: Files that differ from upstream 81ce9a9f, and a copy of upstream
+        run: |
+          mkdir logs
+          git fetch -q https://github.com/postfiatorg/postfiatl1v2 main
+          git merge-base --is-ancestor "$UPSTREAM" FETCH_HEAD
+          git diff --name-only "$UPSTREAM" HEAD -- . ':!.github' | tee logs/files.txt
+          git worktree add -q --detach ../upstream "$UPSTREAM"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20.20.2"
+      - name: Locked JavaScript and Python packages
+        run: |
+          npm ci --prefix wallet-proxy --ignore-scripts
+          cp -r wallet-proxy/node_modules ../upstream/wallet-proxy/
+          python3 -m venv ../venv
+          ../venv/bin/pip install -q --require-hashes -r requirements-test.txt
+      - name: 54 signed messages, read by both SDKs of upstream and of this branch
+        run: |
+          D=.github/message-readers
+          node $D/matrix.js build wallet-proxy logs/messages.json
+          node $D/matrix.js read ../upstream/wallet-proxy logs/messages.json > logs/js_main.txt
+          node $D/matrix.js read wallet-proxy logs/messages.json > logs/js_new.txt
+          ../venv/bin/python $D/matrix.py ../upstream/python logs/messages.json > logs/py_main.txt
+          ../venv/bin/python $D/matrix.py python logs/messages.json > logs/py_new.txt
+          paste -d' ' logs/js_main.txt <(cut -d' ' -f5 logs/py_main.txt) <(cut -d' ' -f5 logs/js_new.txt) <(cut -d' ' -f5 logs/py_new.txt)
+      - name: The repository's message tests and wallet proxy suite
+        run: |
+          PYTHONPATH=python ../venv/bin/python -m pytest -q python/tests/test_message_protocol.py python/tests/test_message_protocol_immutability.py | tee logs/pytest.txt
+          npm --prefix wallet-proxy test | tee logs/npm.txt
+          python3 scripts/test-message-protocol-vectors.py | tee logs/vectors.txt
+      - name: Weakened copies
+        run: ../venv/bin/python .github/message-readers/weakened.py . | tee logs/weakened.txt
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: logs
+          path: logs
+  result:
+    needs: checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: logs
+          path: logs
+      - name: Only the two readers, their tests and the spec differ from upstream 81ce9a9f
+        run: diff logs/files.txt <(printf '%s\n' docs/specs/message-protocol-v1.md python/postfiat_rpc/message_protocol.py python/tests/test_message_protocol.py wallet-proxy/message-protocol.js wallet-proxy/test_message_protocol.js)
+      - name: Of 54 signed messages 3 follow the spec, upstream's JavaScript opens 36 and its Python 53
+        run: |
+          test "$(wc -l < logs/js_main.txt) $(grep -c ' opened$' logs/js_main.txt) $(grep -c ' opened$' logs/py_main.txt)" = "54 36 53"
+          test "$(cat logs/js_main.txt logs/py_main.txt | grep -vcE ' (opened|refused)$')" = 0
+      - name: Upstream's two readers disagree on 17 of the 54
+        run: test "$(diff logs/js_main.txt logs/py_main.txt | grep -c '^<')" = 17
+      - name: Upstream's Python opens an unbound wrap once visibility is left unset, and refuses it as PRIVATE
+        run: |
+          grep -qx '2 2 2 unbound refused' logs/py_main.txt
+          grep -qx '0 2 2 unbound opened' logs/py_main.txt
+      - name: Both readers of this branch open exactly the 3 messages that follow the spec
+        run: |
+          cmp logs/js_new.txt logs/py_new.txt
+          diff <(grep ' opened$' logs/js_new.txt) <(printf '%s\n' '1 1 - normal opened' '2 2 2 normal opened' '3 2 2 normal opened')
+          test "$(grep -c ' refused$' logs/js_new.txt)" = 51
+      - name: 42 Python message tests, the wallet proxy suite (78 files) and the frozen vectors pass
+        run: |
+          grep -q '^42 passed' logs/pytest.txt
+          grep -q 'wallet-proxy regression suite passed (78/78)' logs/npm.txt
+          grep -q 'vectors PASSED (vectors=11' logs/vectors.txt
+      - name: 16 weakened copies of the fix, the tests fail on each
+        run: |
+          grep -qx 'unedited 0 0' logs/weakened.txt
+          test "$(grep -c '^caught ' logs/weakened.txt)" = 16
+          grep -qx '16 copies, missed 0' logs/weakened.txt
