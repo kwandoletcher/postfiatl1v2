@@ -19,6 +19,7 @@ COPIES = [
     ("block height not compared", READER, ' or qc["block"]["height"] != height', ""),
     ("second vote set accepted", READER, 'if "votes" in certificate or "vote_set" in certificate:', "if False:"),
     ("missing commit not refused", READER, "if not header.get(\"consensus_v2_commit\"):\n        raise", "if False:\n        raise"),
+    ("missing precommit in the commit not refused", READER, "if not qc:\n        raise", "if False:\n        raise"),
     ("vote scheme not compared with the registry", READER, "if any(tag != vote_tag for _, tag, _ in votes):", "if False:"),
     ("key size not checked", READER, ' or len(r["public_key_hex"]) != 2 * key_bytes', ""),
     ("key scheme not checked", READER, 'r["algorithm_id"] != scheme or ', ""),

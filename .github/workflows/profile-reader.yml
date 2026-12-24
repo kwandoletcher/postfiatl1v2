@@ -96,12 +96,13 @@ jobs:
           grep -F 'after uptime observer: votes credited block 4: 6, block 5: 6, block 6: 6, block 7: 6, block 8: 6' logs/after.txt
       - name: The rehearsal itself now reads its blocks through the Python SDK
         run: test "$(grep -E '^Python SDK read [56] votes at height [1478]$' logs/rehearsal.txt | tee /dev/stderr | wc -l)" -eq 4
-      - name: 20 refusals of altered certificates pass, and no earlier reader or observer test changed
+      - name: 22 refusals of altered certificates pass, two of them a commit without a precommit, and no earlier reader or observer test changed
         run: |
-          test "$(grep -cE 'test_profile_block_votes.py::test_refused\[.*PASSED' logs/tests.txt)" -eq 20
-          tail -1 logs/tests.txt | grep -E ' 52 passed'
+          test "$(grep -cE 'test_profile_block_votes.py::test_refused\[.*PASSED' logs/tests.txt)" -eq 22
+          test "$(grep -cE 'test_refused\[a commit with(out a| an empty) precommit\] PASSED' logs/tests.txt)" -eq 2
+          tail -1 logs/tests.txt | grep -E ' 54 passed'
           if grep -E 'test_compact_votes|test_validator_uptime_observer|test_pq' logs/names.txt; then exit 1; fi
-      - name: 20 weakened copies of the fix, the tests fail on each
+      - name: 21 weakened copies of the fix, the tests fail on each
         run: |
           cat logs/weakened.txt
-          grep -F '20 weakened copies, 0 surprises' logs/weakened.txt
+          grep -F '21 weakened copies, 0 surprises' logs/weakened.txt
