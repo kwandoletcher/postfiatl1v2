@@ -82,14 +82,18 @@ jobs:
         run: |
           grep -F "tombstones_give_both_locks' depends on axioms: [propext, Quot.sound]" logs/axioms.txt
           grep -F "dropping_retired_keeps_live_claims' depends on axioms: [propext, Classical.choice, Quot.sound]" logs/axioms.txt
+      - name: Lean, a reference or the whole input entry, the key signs the same claims, given that closed orders are refused
+        run: |
+          grep -F "tombstones_sign_as_kept_entries' depends on axioms: [propext, Quot.sound]" logs/axioms.txt
+          grep -E '^PASS  copy 5: keep every entry but never refuse a closed order: proof fails at tombstones_sign_as_kept_entries$' logs/weakened.txt
       - name: 4 weakened copies of the safe rule, the proof fails on each
         run: |
           cat logs/weakened.txt
           grep -qE '^PASS  copy 0:.*all proofs pass$' logs/weakened.txt
-          test "$(grep -cE '^PASS  copy [1-4]:.*proof fails at SignerRecord.Sound.act$' logs/weakened.txt)" -eq 4
-      - name: The repository's own proof checker passes, 158 FastPay theorems, only upstream's 3 out-of-date pins reported
+          test "$(grep -cE '^PASS  copy [1-4]:.*proof fails at SignerRecord.Sound.act(, tombstones_sign_as_kept_entries)?$' logs/weakened.txt)" -eq 4
+      - name: The repository's own proof checker passes, 159 FastPay theorems, only upstream's 3 out-of-date pins reported
         run: |
-          grep -F 'manifest: exact match, 158 theorems' logs/gate.txt
+          grep -F 'manifest: exact match, 159 theorems' logs/gate.txt
           cat logs/pins.txt
           test "$(wc -l < logs/pins.txt)" -eq 3
           grep -F 'formal/lean/fastpay-v3: 3/15 modeled source file(s) drifted' logs/gate.txt

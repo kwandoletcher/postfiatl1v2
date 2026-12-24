@@ -4,4 +4,5 @@ open FastPayV3
 #print axioms close_pruning_two_certificates
 #print axioms close_pruning_breaks_single_lock
 #print axioms tombstones_give_both_locks
+#print axioms tombstones_sign_as_kept_entries
 #print axioms dropping_retired_keeps_live_claims
