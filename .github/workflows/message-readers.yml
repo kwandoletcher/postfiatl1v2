@@ -42,6 +42,22 @@ jobs:
           ../venv/bin/python $D/matrix.py ../upstream/python logs/messages.json > logs/py_main.txt
           ../venv/bin/python $D/matrix.py python logs/messages.json > logs/py_new.txt
           paste -d' ' logs/js_main.txt <(cut -d' ' -f5 logs/py_main.txt) <(cut -d' ' -f5 logs/js_new.txt) <(cut -d' ' -f5 logs/py_new.txt)
+      - name: The new tests on upstream's readers
+        run: |
+          cp python/tests/test_message_protocol.py ../upstream/python/tests/
+          cp wallet-proxy/test_message_protocol.js ../upstream/wallet-proxy/
+          cp -r docs/fixtures/message-protocol ../upstream/docs/fixtures/
+          git -C ../upstream diff --quiet -- python/postfiat_rpc wallet-proxy/message-protocol.js
+          cd ../upstream
+          only() { sed "/^  await test/{/$1/!d}" wallet-proxy/test_message_protocol.js > wallet-proxy/only.js; node wallet-proxy/only.js; }
+          for t in reader_refuses_unset shared_reader_labels; do
+            PYTHONPATH=python ../venv/bin/python -m pytest -q python/tests/test_message_protocol.py -k $t > out.txt && r=passes || r=fails
+            echo "python $t $r: $(tail -1 out.txt)"
+          done | tee "$GITHUB_WORKSPACE/logs/new_main.txt"
+          for t in testReaderRefusesWrongCipherSuite testSharedReaderLabels testRecipientCapsAndChainIdNulGuard; do
+            only $t > out.txt 2>&1 && r=passes || r=fails
+            echo "javascript $t $r: $(grep -m1 -E 'Missing expected rejection|tests passed' out.txt)"
+          done | tee -a "$GITHUB_WORKSPACE/logs/new_main.txt"
       - name: The repository's message tests and wallet proxy suite
         run: |
           PYTHONPATH=python ../venv/bin/python -m pytest -q python/tests/test_message_protocol.py python/tests/test_message_protocol_immutability.py | tee logs/pytest.txt
@@ -61,8 +77,8 @@ jobs:
         with:
           name: logs
           path: logs
-      - name: Only the two readers, their tests and the spec differ from upstream 81ce9a9f
-        run: diff logs/files.txt <(printf '%s\n' docs/specs/message-protocol-v1.md python/postfiat_rpc/message_protocol.py python/tests/test_message_protocol.py wallet-proxy/message-protocol.js wallet-proxy/test_message_protocol.js)
+      - name: Only the two readers, their tests, one fixture and the spec differ from upstream 81ce9a9f
+        run: diff logs/files.txt <(printf '%s\n' docs/fixtures/message-protocol/reader-labels-v1.json docs/specs/message-protocol-v1.md python/postfiat_rpc/message_protocol.py python/tests/test_message_protocol.py wallet-proxy/message-protocol.js wallet-proxy/test_message_protocol.js)
       - name: Of 54 signed messages 3 follow the spec, upstream's JavaScript opens 36 and its Python 53
         run: |
           test "$(wc -l < logs/js_main.txt) $(grep -c ' opened$' logs/js_main.txt) $(grep -c ' opened$' logs/py_main.txt)" = "54 36 53"
@@ -78,9 +94,14 @@ jobs:
           cmp logs/js_new.txt logs/py_new.txt
           diff <(grep ' opened$' logs/js_new.txt) <(printf '%s\n' '1 1 - normal opened' '2 2 2 normal opened' '3 2 2 normal opened')
           test "$(grep -c ' refused$' logs/js_new.txt)" = 51
-      - name: 42 Python message tests, the wallet proxy suite (78 files) and the frozen vectors pass
+      - name: The new tests, two per SDK, fail on upstream's readers
         run: |
-          grep -q '^42 passed' logs/pytest.txt
+          test "$(grep -cE '^python (reader_refuses_unset|shared_reader_labels) fails: .*failed' logs/new_main.txt)" = 2
+          test "$(grep -cE '^javascript (testReaderRefusesWrongCipherSuite|testSharedReaderLabels) fails: .*Missing expected rejection' logs/new_main.txt)" = 2
+          grep -q '^javascript testRecipientCapsAndChainIdNulGuard passes' logs/new_main.txt
+      - name: 43 Python message tests, the wallet proxy suite (78 files) and the frozen vectors pass
+        run: |
+          grep -q '^43 passed' logs/pytest.txt
           grep -q 'wallet-proxy regression suite passed (78/78)' logs/npm.txt
           grep -q 'vectors PASSED (vectors=11' logs/vectors.txt
       - name: 16 weakened copies of the fix, the tests fail on each
