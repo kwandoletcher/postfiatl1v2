@@ -1,0 +1,82 @@
+name: export-proof-both-sides
+on:
+  push:
+    branches: [ci/export-proof-both-sides]
+permissions:
+  contents: read
+env:
+  UPSTREAM: 85c307b1784b60bd532f203ed9c4a4119484ce99
+  EARLIER: 6526b8be13634440d2029f9d5172f512bc6b5478
+  CRATE: postfiat-pftl-uniswap-proofs
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Files that differ from upstream 85c307b1
+        run: |
+          set -o pipefail
+          mkdir -p logs
+          git fetch --quiet --depth=1 https://github.com/postfiatorg/postfiatl1v2 "$UPSTREAM"
+          git diff --name-only "$UPSTREAM" HEAD | tee logs/names.txt
+          rustup toolchain install 1.95.0 --profile minimal --component clippy --component rustfmt
+      - name: The crate's suite, formatting and clippy
+        run: |
+          set -o pipefail
+          cargo +1.95.0 fmt -p "$CRATE" -- --check
+          cargo +1.95.0 clippy --locked -p "$CRATE" --all-targets -- -D warnings
+          cargo +1.95.0 test --locked -p "$CRATE" | tee logs/suite.txt
+      - name: The earlier tests, then these tests, on each weakened clause
+        run: |
+          set -o pipefail
+          tests=crates/pftl_uniswap_proofs/src/tests.rs
+          cp "$tests" "$RUNNER_TEMP/now.rs"
+          python3 .github/both-sides/weaken.py patch .
+          binary() {
+            cargo +1.95.0 test --locked -p "$CRATE" --lib --no-run --message-format=json \
+              | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")][-1])'
+          }
+          git fetch --quiet --depth=1 https://github.com/kwandoletcher/postfiatl1v2 "$EARLIER"
+          git show "$EARLIER:$tests" > "$tests"
+          cp "$(binary)" "$RUNNER_TEMP/earlier"
+          cp "$RUNNER_TEMP/now.rs" "$tests"
+          cp "$(binary)" "$RUNNER_TEMP/now"
+          cd crates/pftl_uniswap_proofs
+          for which in earlier now; do
+            python3 ../../.github/both-sides/weaken.py run "$RUNNER_TEMP/$which" "../../logs/$which.txt"
+          done
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: logs
+          path: logs
+  # One step per claim, read from the logs of the job above.
+  result:
+    needs: [checks]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: logs
+          path: logs
+      - name: Only tests.rs differs from upstream 85c307b1
+        run: test "$(grep -v '^.github/' logs/names.txt)" = crates/pftl_uniswap_proofs/src/tests.rs
+      - name: The crate's suite passes 51 of 51 on the unedited verifier
+        run: grep 'test result' logs/suite.txt | head -1 | grep 'ok. 51 passed; 0 failed'
+      - name: Each of the 29 clauses removed, only its own test fails
+        run: |
+          test "$(grep -cE '^[0-9]+:off caught by [a-z_]+$' logs/now.txt)" -eq 29
+          test "$(grep -E '^[0-9]+:off ' logs/now.txt | awk '{print $4}' | sort -u | wc -l)" -eq 29
+      - name: 11 of 22 one-sided or partial comparisons went unnoticed by the earlier tests
+        run: |
+          grep -vE ':off |^none ' logs/earlier.txt
+          test "$(grep -vE ':off |^none ' logs/earlier.txt | wc -l)" -eq 22
+          test "$(grep -vE ':off |^none ' logs/earlier.txt | grep -c ' unnoticed$')" -eq 11
+      - name: These tests catch all 22
+        run: |
+          grep -vE ':off |^none ' logs/now.txt
+          test "$(grep -vE ':off |^none ' logs/now.txt | grep -c ' caught by ')" -eq 22
+          test "$(grep ' unnoticed$' logs/now.txt | tr '\n' ' ')" = "none unnoticed "
