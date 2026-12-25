@@ -1,0 +1,91 @@
+name: nav-credit-spread
+on:
+  push:
+    branches: [ci/nav-credit-spread]
+permissions:
+  contents: read
+env:
+  UPSTREAM: 81ce9a9fa9952f2d2982a76c1c32ec8e435fbb35
+defaults:
+  run:
+    shell: bash
+jobs:
+  tool:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Files that differ from upstream 81ce9a9f
+        run: |
+          mkdir logs
+          git fetch --quiet --depth=1 https://github.com/postfiatorg/postfiatl1v2 "$UPSTREAM"
+          git diff --name-status "$UPSTREAM" HEAD -- . ':!.github/nav-credit-spread' ':!.github/workflows/nav-credit-spread.yml' | tee logs/names.txt
+      - name: The tests
+        working-directory: tools/nav-credit-spread
+        run: python3 -m unittest -v test_nav_credit_spread 2>&1 | tee ../../logs/tests.txt
+      - name: Three coins priced from the saved quotes
+        working-directory: tools/nav-credit-spread
+        run: |
+          for coin in a666-epoch-8 b24 binance-basis; do
+            python3 nav_credit_spread.py quote "examples/$coin.json" --snapshot fixtures/snapshot-20261225.json; echo
+          done | tee ../../logs/saved.txt
+      - name: A666 priced from live quotes
+        working-directory: tools/nav-credit-spread
+        run: python3 nav_credit_spread.py quote examples/a666-epoch-8.json | tee ../../logs/live.txt
+      - name: November 2022, inputs rebuilt from the public archives
+        working-directory: tools/nav-credit-spread
+        run: |
+          python3 nav_credit_spread.py replay --refetch "$RUNNER_TEMP/archive" --out "$RUNNER_TEMP/results.json" | tee ../../logs/replay.txt
+          cmp "$RUNNER_TEMP/results.json" replay/results.json
+          tail -n +3 ../../logs/replay.txt | cmp - replay/output.txt
+          echo "results.json and output.txt match the ones in the PR" | tee -a ../../logs/replay.txt
+      - name: Broken copies
+        run: python3 .github/nav-credit-spread/weakened.py tools/nav-credit-spread | tee logs/weakened.txt
+      - name: The strict docs build and the doc link check
+        run: |
+          python3 -m venv "$RUNNER_TEMP/docs"
+          "$RUNNER_TEMP/docs/bin/pip" install --quiet --require-hashes -r requirements-docs.txt
+          export PATH="$RUNNER_TEMP/docs/bin:$PATH"
+          scripts/public-doc-links | tee logs/docs.txt
+          mkdocs build --strict
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: logs
+          path: logs
+  # One step per claim, read from the logs of the job above.
+  result:
+    needs: [tool]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: logs
+          path: logs
+      - name: 20 tests pass
+        run: grep -qx 'Ran 20 tests in .*' logs/tests.txt && grep -qx 'OK' logs/tests.txt
+      - name: Hyperliquid is priced from live HYPE puts, with its crash risk share
+        run: grep -qE '^Hyperliquid account +62\.8% +[0-9.]+% to [0-9.]+% +[0-9]+%.* quoted. HYPE_USDC-' logs/live.txt
+      - name: Binance is a model range, an unknown venue gets the penalty, Schwab gets no figure
+        run: |
+          grep -qE '^Margin on Binance +45\.0% +[0-9.]+% to [0-9.]+% .* model: BNB' logs/saved.txt
+          grep -qE '^Unnamed exchange .* penalty:' logs/saved.txt
+          grep -q 'no figure. 100\.0% of it sits where this tool cannot price the risk. That is not zero risk.' logs/saved.txt
+      - name: The model prices 6 of 13 real puts under the ask
+        run: grep -q 'BTC 2 of 5, ETH 1 of 3, SOL 2 of 3, HYPE 1 of 2' logs/saved.txt
+      - name: The FTX replay repeats from the public archives, 84 files matched
+        run: |
+          grep -qx '84 monthly price files match their published SHA-256' logs/replay.txt
+          grep -qx 'Rebuilt inputs are identical to the saved ones' logs/replay.txt
+          grep -qx 'results.json and output.txt match the ones in the PR' logs/replay.txt
+      - name: FTX net 43.6 hours before, gross 3.4 hours after, 89 false alarms listed over four FTT and BNB runs
+        run: |
+          test "$(grep -c '2022-11-06T16:00Z, 43.6 hours before withdrawals stopped' logs/replay.txt)" = 2
+          test "$(grep -c '2022-11-08T15:00Z, 3.4 hours AFTER withdrawals stopped' logs/replay.txt)" = 2
+          test "$(grep -c '      false alarm ' logs/replay.txt)" = "89"
+      - name: 16 broken copies, the tests fail on each
+        run: |
+          grep -q '^OK  control (no change): exit 0' logs/weakened.txt
+          test "$(grep -c '^OK .*: exit 1' logs/weakened.txt)" = 16
+          grep -qx 'unexpected results: 0' logs/weakened.txt
