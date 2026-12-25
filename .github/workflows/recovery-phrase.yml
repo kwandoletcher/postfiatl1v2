@@ -1,0 +1,96 @@
+name: recovery-phrase
+on:
+  push:
+    branches: [ci/recovery-phrase]
+permissions:
+  contents: read
+env:
+  UPSTREAM: 81ce9a9fa9952f2d2982a76c1c32ec8e435fbb35
+defaults:
+  run:
+    shell: bash
+jobs:
+  network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Files that differ from upstream 81ce9a9f
+        run: |
+          mkdir logs
+          git fetch --quiet --depth=1 https://github.com/postfiatorg/postfiatl1v2 "$UPSTREAM"
+          git diff --name-only "$UPSTREAM" HEAD -- . ':!.github' | tee logs/names.txt
+          git show "$UPSTREAM:crates/rpc_sdk/src/bin/root_account.rs" | { grep -ciE 'phrase|mnemonic' || true; } | tee logs/upstream_mentions.txt
+      - name: The strict docs build and the doc link check
+        run: |
+          python3 -m venv "$RUNNER_TEMP/docs"
+          "$RUNNER_TEMP/docs/bin/pip" install --quiet --require-hashes -r requirements-docs.txt
+          export PATH="$RUNNER_TEMP/docs/bin:$PATH"
+          scripts/public-doc-links | tee logs/docs.txt
+          mkdocs build --strict
+      - name: Install Rust 1.95.0
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Build the node and the offline wallet
+        run: |
+          cargo +1.95.0 build --release --locked -p postfiat-node -p postfiat-rpc-sdk \
+            --features postfiat-node/new-devnet-accounts,postfiat-rpc-sdk/new-devnet-accounts \
+            --bin postfiat-node --bin postfiat-root-account --example validator_profile_network
+      - name: Six validators, pay, delete both key files, restore from the words, pay again
+        run: |
+          sudo sysctl -w net.ipv4.ip_local_port_range="40000 60999"
+          mkdir "$RUNNER_TEMP/work"
+          target/release/examples/validator_profile_network "$RUNNER_TEMP/fixture"
+          python3 scripts/devnet-validator-profile-check --rehearse --recovery-phrase \
+            --binary target/release/postfiat-node --root-wallet target/release/postfiat-root-account \
+            --fixture-dir "$RUNNER_TEMP/fixture" --work-dir "$RUNNER_TEMP/work" | tee logs/demo.txt
+      - name: The same words in the offline wallet and the packaged browser module
+        run: |
+          node --test wallet-web/src/lib/wasm-recovery-phrase.test.js | tee logs/browser.txt
+          node .github/recovery-phrase/random_wallets.mjs target/release/postfiat-root-account | tee logs/random.txt
+      - name: Tests of the SDK and of the browser crate
+        run: |
+          cargo +1.95.0 test --release --locked -p postfiat-rpc-sdk --features new-devnet-accounts | tee logs/sdk.txt
+          cargo +1.95.0 test --release --locked -p postfiat-wallet-wasm --features new-devnet-accounts option_d | tee logs/wasm.txt
+      - name: Weakened copies
+        run: python3 .github/recovery-phrase/weakened.py . | tee logs/weakened.txt
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: logs
+          path: logs
+  # One step per claim, read from the logs of the job above.
+  result:
+    needs: [network]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: logs
+          path: logs
+      - name: Upstream's offline wallet has no phrase command
+        run: test "$(cat logs/upstream_mentions.txt)" = 0
+      - name: A wallet made from 24 words pays, loses both key files, is restored from the words and pays again
+        run: |
+          grep -q '^Deleted both backups and restored them from words.txt' logs/demo.txt
+          test "$(grep -cE '^height [0-9]+ accepted [0-9a-f]+ fee [0-9]+: (fund the new wallet|appoint its everyday key|pay|pay with the restored everyday key|replace the everyday key with the restored root key)$' logs/demo.txt)" = 5
+      - name: The payee holds both payments on every validator
+        run: grep -qE '^wallet balance [0-9]+ atoms, payee balance 2000 atoms$' logs/demo.txt
+      - name: 6 published wallets and 25 random ones match the packaged browser module byte for byte
+        run: |
+          grep -qE '^(# |. )?pass 1$' logs/browser.txt
+          grep -q '^test recovery_phrase::phrases_restore_the_browser_wallet_byte_for_byte ... ok$' logs/sdk.txt
+          grep -qx '25 of 25 wallets byte-identical, all verified over stdin' logs/random.txt
+      - name: Every SDK test passes, five of them on recovery phrases
+        run: |
+          test "$(grep -c '^test recovery_phrase::.* ok$' logs/sdk.txt)" = 5
+          ! grep -q '^test result: FAILED' logs/sdk.txt logs/wasm.txt
+      - name: 18 weakened copies, the phrase tests fail on each
+        run: |
+          grep -q '^OK  control (no change): exit 0' logs/weakened.txt
+          test "$(grep -c '^OK .*: exit 101, compiled=True' logs/weakened.txt)" = 18
+          grep -qx 'unexpected results: 0' logs/weakened.txt
