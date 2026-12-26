@@ -1,0 +1,51 @@
+name: exit-proof-program
+on:
+  push:
+    branches: ['ci/navcoin-exit-program*']
+permissions:
+  contents: read
+env:
+  PR: b3a75913b5d400e30c7643b7aa563b0b709dfcd6
+  CARGO_TERM_COLOR: never
+jobs:
+  program:
+    name: The pinned V2 proof program runs a real move
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: b3a75913b5d400e30c7643b7aa563b0b709dfcd6
+          persist-credentials: false
+      - name: Make room
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - name: Six validators sign the moves
+        run: |
+          set -o pipefail
+          rustup toolchain install 1.95.0 --profile minimal
+          export PFTL_EXPORT_V2_FIXTURE_DIR="$PWD/../fixtures" CARGO_PROFILE_DEV_DEBUG=0
+          cargo +1.95.0 test --quiet --locked -p postfiat-node --bin postfiat-node -- --ignored --nocapture --test-threads=1 \
+            pftl_uniswap_export_receipt_tests:: 2>&1 | grep -v prewarm
+          rm -rf target
+      - name: Build the V2 proof program with the repository's pinned image
+        id: elf
+        run: |
+          set -o pipefail
+          export CARGO_TARGET_DIR="$PWD/../export"
+          programs/pftl-uniswap-receipt-v2/build.sh | tail -1 | tee ../elf.txt
+          cat programs/pftl-uniswap-receipt-v2/program-info.json
+          grep -q "$(cut -c1-64 ../elf.txt)" programs/pftl-uniswap-receipt-v2/program-info.json
+          echo "sha=$(cut -c1-12 ../elf.txt)" >> "$GITHUB_OUTPUT"
+      - name: "Program ${{ steps.elf.outputs.sha }} is the one in program-info.json"
+        run: cat ../elf.txt
+      - name: Run the program on the move in SP1's CPU executor, without proving
+        id: run
+        run: |
+          set -o pipefail
+          sudo apt-get install -y -qq protobuf-compiler > /dev/null
+          export CARGO_TARGET_DIR="$PWD/../host" SP1_PROVER=cpu
+          cargo +1.95.0 run --quiet --release --locked --manifest-path tools/pftl-uniswap-prover/Cargo.toml -- \
+            export-v2 --elf ../export/export-elf/pftl-uniswap-receipt-v2-program --witness ../fixtures/receipt.json --output-dir ../out 2>&1 | tail -40
+          ls -l ../out && echo "bytes=$(stat -c %s ../out/public-values.bin)" >> "$GITHUB_OUTPUT"
+      - name: "The program committed ${{ steps.run.outputs.bytes }} public bytes. No Ethereum proof was generated"
+        run: test '${{ steps.run.outputs.bytes }}' = 1312 && xxd ../out/public-values.bin | head -50
