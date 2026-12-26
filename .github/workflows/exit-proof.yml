@@ -1,0 +1,66 @@
+name: exit-proof
+on:
+  push:
+    branches: ['ci/navcoin-exit-proof*']
+env:
+  MAIN: 81ce9a9fa9952f2d2982a76c1c32ec8e435fbb35
+  PR: b3a75913b5d400e30c7643b7aa563b0b709dfcd6
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: never
+jobs:
+  moves:
+    name: Two queued moves, then a new price
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build main 81ce9a9f and the PR head b3a75913
+        run: |
+          git fetch --quiet https://github.com/postfiatorg/postfiatl1v2 main && git worktree add --quiet --detach ../main "$MAIN"
+          git worktree add --quiet --detach ../pr "$PR" && git -C ../pr status --short && git -C ../pr log -1 --oneline
+          rustup toolchain install 1.95.0 --profile minimal && mkdir ../bin logs
+          export CARGO_TARGET_DIR="$(realpath ..)/target"
+          (cd ../main && cargo +1.95.0 build --quiet --locked -p postfiat-node --bin postfiat-node && mv "$CARGO_TARGET_DIR/debug/postfiat-node" ../bin/node-main)
+          (cd ../pr && cargo +1.95.0 build --quiet --locked -p postfiat-node --bin postfiat-node && mv "$CARGO_TARGET_DIR/debug/postfiat-node" ../bin/node-pr)
+          # The check comes from main's proof crate, which the PR does not change.
+          git diff --quiet "$MAIN" "$PR" -- crates/pftl_uniswap_proofs programs
+          mkdir ../main/crates/pftl_uniswap_proofs/examples && cp .github/exit-proof/check_input.rs ../main/crates/pftl_uniswap_proofs/examples/
+          (cd ../main && cargo +1.95.0 build --quiet --locked -p postfiat-pftl-uniswap-proofs --example check_input && mv "$CARGO_TARGET_DIR/debug/examples/check_input" ../bin/)
+          sha256sum ../bin/*
+      - name: Six validators sign two moves and a new price (the PR's own test)
+        run: |
+          set -o pipefail
+          export CARGO_TARGET_DIR="$(realpath ..)/target" PFTL_EXPORT_V2_FIXTURE_DIR="$(realpath ..)/fixtures"
+          cd ../pr && cargo +1.95.0 test --quiet --locked -p postfiat-node --bin postfiat-node -- --ignored --nocapture --test-threads=1 \
+            pftl_uniswap_export_receipt_tests:: 2>&1 | grep -v prewarm | tee "$GITHUB_WORKSPACE/logs/network-test.txt"
+          grep -q 'test result: ok. 1 passed' "$GITHUB_WORKSPACE/logs/network-test.txt"
+      - name: Ask both nodes to pack both moves from that chain's data
+        id: r
+        run: python3 -I .github/exit-proof/compare.py "$(realpath ../fixtures)" "$(realpath ../bin/node-main)" "$(realpath ../bin/node-pr)" "$(realpath ../bin/check_input)" logs/compare.txt
+      - name: "Chain: ${{ steps.r.outputs.blocks }} blocks verified by main. Price: ${{ steps.r.outputs.price }}"
+        run: test '${{ steps.r.outputs.blocks }}' = 13
+      - name: "Main, move 1: refused, ${{ steps.r.outputs.main1 }}"
+        run: grep -c '^main. exit 1, .*current route state is newer' logs/compare.txt
+      - name: "Main, move 2: refused, ${{ steps.r.outputs.main2 }}"
+        run: test "$(grep -c '^main. exit 1, .*current route state is newer' logs/compare.txt)" -eq 2
+      - name: "PR, move 1: ${{ steps.r.outputs.pr1 }}"
+        run: grep 'move1-v[12].json. accepted' logs/compare.txt
+      - name: "PR, move 2: ${{ steps.r.outputs.pr2 }}"
+        run: grep 'move2-v[12].json. accepted' logs/compare.txt
+      - name: "Altered route, receipt, amount, recipient, block text: ${{ steps.r.outputs.altered }}"
+        run: test '${{ steps.r.outputs.altered }}' = '5 of 5 refused'
+      - name: "Wrong base digest, unknown move, mixed flags: ${{ steps.r.outputs.bad }}"
+        run: test '${{ steps.r.outputs.bad }}' = '3 of 3 turned down'
+      - name: Publish the logs. No Ethereum proof was generated
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch="evidence/exit-proof-$GITHUB_RUN_ID" && cp -r logs /tmp/logs && git checkout --quiet --orphan "$branch" && git rm -rfq . && cp /tmp/logs/*.txt .
+          git config user.name 'github-actions[bot]' && git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add network-test.txt compare.txt && git commit --quiet -m "Logs of run $GITHUB_RUN_ID at $GITHUB_SHA"
+          gh auth setup-git && git push --quiet "https://github.com/$GITHUB_REPOSITORY" "$branch" && git rev-parse HEAD
