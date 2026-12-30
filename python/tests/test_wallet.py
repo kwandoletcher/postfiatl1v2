@@ -2602,15 +2602,23 @@ class WalletHelperTests(unittest.TestCase):
             key_report={},
         )
         client = PostFiatRpcClient("127.0.0.1:1234")
+        confirmed = {
+            "tx_id": tx_id,
+            "confirmed": True,
+            "receipt": {"tx_id": tx_id, "accepted": True},
+            "block": {"header": {"height": 10}},
+        }
         for finality in (
-            {"block": {"header": {"height": 10}}, "local_hot_finality": []},
-            {
-                "block": {"header": {"height": 10}},
-                "local_hot_finality": [
-                    {"receipt": {"tx_id": tx_id, "accepted": False}},
-                    {"receipt": {"tx_id": "other", "accepted": True}},
-                ],
-            },
+            None,
+            {**confirmed, "confirmed": False},
+            {**confirmed, "confirmed": 1},
+            {**confirmed, "tx_id": "other"},
+            {**confirmed, "receipt": None},
+            {**confirmed, "receipt": {"tx_id": tx_id, "accepted": False}},
+            {**confirmed, "receipt": {"tx_id": "other", "accepted": True}},
+            {**confirmed, "block": None},
+            {**confirmed, "block": {"header": {"height": 0}}},
+            {**confirmed, "block": {"header": {"height": True}}},
         ):
             with self.subTest(finality=finality):
                 submitted = wallet_module.SendPftResult(
@@ -2632,7 +2640,7 @@ class WalletHelperTests(unittest.TestCase):
                             "receipt": {"tx_id": tx_id, "accepted": False},
                             "block": {"header": {"height": 10}},
                         },
-                    ),
+                    ) as tx,
                     mock.patch.object(client, "receipts", return_value=[
                         {"tx_id": "other", "accepted": True}
                     ]) as receipts,
@@ -2650,7 +2658,45 @@ class WalletHelperTests(unittest.TestCase):
                 self.assertFalse(result.finalized)
                 self.assertTrue(result.pending)
                 self.assertTrue(result.finality_timeout)
+                tx.assert_called_once_with(tx_id)
                 receipts.assert_not_called()
+
+    def test_send_pft_and_poll_finality_uses_the_confirmation_in_the_submit_reply(self) -> None:
+        # A real reply of a four-validator local chain. Its block certificate and
+        # commit proof, local paths and timings are cut. `round_ok` is false because
+        # the node had not yet sent the certified block to its peers. The block is final.
+        reply = json.loads(
+            (Path(__file__).parent / "fixtures" / "transfer_finality_submit_reply.json").read_text(encoding="utf-8")
+        )
+        self.assertIs(reply["finality"]["confirmed"], True)
+        self.assertIs(reply["round_ok"], False)
+        wallet = TransparentWallet("postfiat-local", 0, "pf-from", "00", Path("key"), Path("backup"), {})
+        client = PostFiatRpcClient("127.0.0.1:1234")
+        submitted = wallet_module.SendPftResult(
+            tx_id=reply["tx_id"],
+            quote_response={},
+            signed_transfer={},
+            submit_result=reply,
+            finalized_batch_file=None,
+            receipts_by_validator=(),
+            submit_mode="submit_only",
+            pending=True,
+        )
+        with (
+            mock.patch.object(wallet_module, "send_pft", return_value=submitted),
+            mock.patch.object(client, "tx", side_effect=RpcError("tx", {"code": "unavailable"})) as tx,
+            mock.patch.object(wallet_module.time, "monotonic", side_effect=[0, 0, 200]),
+            mock.patch.object(wallet_module.time, "sleep") as sleep,
+        ):
+            result = send_pft_and_poll_finality(client, wallet=wallet, to_address="pf-to", amount=1_000_000)
+        self.assertTrue(result.finalized)
+        self.assertFalse(result.pending)
+        self.assertFalse(result.finality_timeout)
+        self.assertEqual(result.confirmation, "rpc_confirmed")
+        self.assertEqual(result.submit_mode, "submit_and_poll")
+        self.assertEqual(result.finality_receipt, reply["finality"]["receipt"])
+        tx.assert_not_called()
+        sleep.assert_not_called()
 
     def test_payment_verifier_only_uses_explicit_local_committee_pin_file(self) -> None:
         for path in (None, Path("custody/recovery.json")):
@@ -2675,8 +2721,10 @@ class WalletHelperTests(unittest.TestCase):
             "protocol_version": 1, "sequence": 1, "minimum_fee": 1,
         }}
         rpc_result = {"tx_id": rpc_id, "finality": {
+            "tx_id": rpc_id,
+            "confirmed": True,
+            "receipt": {"tx_id": rpc_id, "accepted": True},
             "block": {"header": {"height": 2}},
-            "local_hot_finality": [{"receipt": {"tx_id": rpc_id, "accepted": True}}],
         }}
         pending = {"confirmation": "pending", "tx_id": signed_id, "report": None}
         def sign(command, **kwargs):
@@ -2894,15 +2942,15 @@ class WalletHelperTests(unittest.TestCase):
         finality_submit_result = {
             "tx_id": tx_id,
             "finality": {
+                "tx_id": tx_id,
+                "confirmed": True,
+                "receipt": {"tx_id": tx_id, "accepted": True},
                 "block": {
                     "header": {
                         "height": 10,
                         "certificate": {"quorum": 5},
                     },
                 },
-                "local_hot_finality": [
-                    {"receipt": {"tx_id": tx_id, "accepted": True}},
-                ],
             },
         }
 
@@ -2921,6 +2969,7 @@ class WalletHelperTests(unittest.TestCase):
                 mock.patch.object(client, "mempool_submit_signed_transfer_finality", return_value=finality_submit_result),
                 mock.patch.object(wallet_module, "_run", side_effect=fake_run),
                 mock.patch.object(wallet_module, "_apply_batch") as fake_apply,
+                mock.patch.object(client, "tx", return_value={}) as tx,
             ):
                 result = send_pft_and_poll_finality(
                     client,
@@ -2929,6 +2978,8 @@ class WalletHelperTests(unittest.TestCase):
                     amount=1_000_000,
                     work_dir=work_dir,
                     use_finality_submit=True,
+                    poll_timeout_seconds=0.02,
+                    poll_interval_seconds=0.01,
                 )
         self.assertEqual(result.submit_mode, "submit_and_poll")
         self.assertEqual(result.confirmation, "rpc_confirmed")
@@ -2938,6 +2989,7 @@ class WalletHelperTests(unittest.TestCase):
         self.assertFalse(result.finality_timeout)
         self.assertIsNotNone(result.finality_receipt)
         self.assertEqual(result.finality_receipt.get("accepted"), True)
+        tx.assert_not_called()
         fake_apply.assert_not_called()
 
     def test_send_pft_result_has_send_mode_fields(self) -> None:

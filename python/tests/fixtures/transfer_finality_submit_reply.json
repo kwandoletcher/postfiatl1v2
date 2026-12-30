@@ -1,0 +1,51 @@
+{
+  "certified_sends_deferred": true,
+  "finality": {
+    "block": {
+      "header": {
+        "batch_id": "952231702a5f8d8cd6dace5b1d3da03aadea3417f7e2170332584e18415e24840bdefc0ca1a5661494ef986eab6b92b9",
+        "batch_kind": "transparent",
+        "block_hash": "f697c50cb01c25bff74e724d5b3d2890d88c655149de774f394c0e822754ba72b4beabad2542687f4359fb39619af387",
+        "certificate_id": "2b395814aa96ff81f406608b45cb36ee1fcc74e0f4aa7277d4fc1d491ae6f8d9abeed6be9498bfcc4b0bafa39543f85e",
+        "height": 2,
+        "parent_hash": "af215854f2658df023d47cf038581d4da39918c6880c07bf0a9bdb1fd9eabec9734a3d17842e9127028597ce0b3b6466",
+        "proposer": "validator-2",
+        "receipt_count": 1,
+        "state_root": "72d5216492914700f0f0c4de477a8d6773ff79bee07000f3e3fde30669b5175783715db8726ba575a3ce9fb2d3e94593",
+        "view": 0
+      },
+      "receipt_ids": [
+        "73eb9ce0bbb375c3916a8f73ecd492ca2ba76ee3f8c1666b0dda3d3927951e631c9cde86dabef58f0a0ed30133ed8ff8"
+      ]
+    },
+    "block_count": 2,
+    "block_log_verified": false,
+    "chain_id": "postfiat-local",
+    "confirmed": true,
+    "genesis_hash": "a096d76b06d6a8dc1edb9cd0983ec2aa2fb38342f31ec7839ce31195fbfea269952fb65d878dc0737b095c4066b98475",
+    "proof_id": "1abcbcba827f8a8977111b6dd49e725a6bdd74f3087133e4eb92b97f3e2637372122a2e360ff33e7882e4e6b1a622107",
+    "protocol_version": 1,
+    "receipt": {
+      "accepted": true,
+      "account_reserve": 10,
+      "code": "accepted",
+      "fee_burned": 33,
+      "fee_charged": 33,
+      "message": "transfer applied; fee burned",
+      "minimum_fee": 33,
+      "state_expansion_fee": 10,
+      "tx_id": "73eb9ce0bbb375c3916a8f73ecd492ca2ba76ee3f8c1666b0dda3d3927951e631c9cde86dabef58f0a0ed30133ed8ff8"
+    },
+    "receipt_count": 1,
+    "receipt_index": 0,
+    "schema": "postfiat-tx-finality-v1",
+    "tip_hash": "f697c50cb01c25bff74e724d5b3d2890d88c655149de774f394c0e822754ba72b4beabad2542687f4359fb39619af387",
+    "tip_state_root": "72d5216492914700f0f0c4de477a8d6773ff79bee07000f3e3fde30669b5175783715db8726ba575a3ce9fb2d3e94593",
+    "tx_id": "73eb9ce0bbb375c3916a8f73ecd492ca2ba76ee3f8c1666b0dda3d3927951e631c9cde86dabef58f0a0ed30133ed8ff8",
+    "verification_mode": "selected-block-hot-path"
+  },
+  "idempotent_replay": false,
+  "round_ok": false,
+  "schema": "postfiat-rpc-mempool-submit-signed-transfer-finality-v1",
+  "tx_id": "73eb9ce0bbb375c3916a8f73ecd492ca2ba76ee3f8c1666b0dda3d3927951e631c9cde86dabef58f0a0ed30133ed8ff8"
+}
