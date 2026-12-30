@@ -975,6 +975,31 @@ def _with_payment_evidence(result: SendPftResult, evidence: dict[str, Any]) -> S
     )
 
 
+def _accepted_receipt(report: Any, tx_id: str | None) -> dict[str, Any] | None:
+    """Return the accepted receipt of ``tx_id`` from one confirmed finality report.
+
+    A certified block alone does not establish this transaction's success, so the
+    report and its receipt must both name the transaction.
+    """
+    if not tx_id or not isinstance(report, dict):
+        return None
+    receipt = report.get("receipt")
+    block = report.get("block")
+    header = block.get("header") if isinstance(block, dict) else None
+    if (
+        report.get("tx_id") == tx_id
+        and report.get("confirmed") is True
+        and isinstance(receipt, dict)
+        and receipt.get("tx_id") == tx_id
+        and receipt.get("accepted") is True
+        and isinstance(header, dict)
+        and type(header.get("height")) is int
+        and header["height"] > 0
+    ):
+        return receipt
+    return None
+
+
 def send_pft_and_poll_finality(
     client: PostFiatRpcClient,
     *,
@@ -1034,42 +1059,19 @@ def send_pft_and_poll_finality(
             result = _verify_submitted_payment(result, finality_trust)
         return result
 
-    # When using finality submit, the round itself returns finality evidence.
-    # The submit_result contains the finality block and hot finality receipts.
+    # A finality submit answers with this transaction's own finality report, the
+    # same report ``tx`` returns later, so a confirmed reply needs no poll.
     if use_finality_submit and result.submit_result:
-        finality = result.submit_result.get("finality")
-        if isinstance(finality, dict):
-            block = finality.get("block")
-            header = block.get("header") if isinstance(block, dict) else None
-            hot_finality = finality.get("local_hot_finality")
-            tx_id = result.tx_id
-            # A certified block alone does not establish this transaction's success.
-            reports = hot_finality if isinstance(hot_finality, list) else []
-            for report in reports:
-                receipt = report.get("receipt") if isinstance(report, dict) else None
-                if (
-                    tx_id
-                    and isinstance(header, dict)
-                    and type(header.get("height")) is int
-                    and header["height"] > 0
-                    and isinstance(receipt, dict)
-                    and receipt.get("tx_id") == tx_id
-                    and receipt.get("accepted") is True
-                ):
-                    return SendPftResult(
-                        tx_id=tx_id,
-                        quote_response=result.quote_response,
-                        signed_transfer=result.signed_transfer,
-                        submit_result=result.submit_result,
-                        finalized_batch_file=None,
-                        receipts_by_validator=(),
-                        submit_mode="submit_and_poll",
-                        pending=False,
-                        finalized=True,
-                        confirmation="rpc_confirmed",
-                        finality_receipt=receipt,
-                        finality_timeout=False,
-                    )
+        receipt = _accepted_receipt(result.submit_result.get("finality"), result.tx_id)
+        if receipt is not None:
+            return replace(
+                result,
+                submit_mode="submit_and_poll",
+                pending=False,
+                finalized=True,
+                confirmation="rpc_confirmed",
+                finality_receipt=receipt,
+            )
     if result.tx_id is None:
         return result
 
@@ -1080,24 +1082,10 @@ def send_pft_and_poll_finality(
     while time.monotonic() < deadline:
         time.sleep(poll_interval_seconds)
         try:
-            tx_info = client.tx(result.tx_id)
-            if isinstance(tx_info, dict):
-                receipt = tx_info.get("receipt")
-                block = tx_info.get("block")
-                header = block.get("header") if isinstance(block, dict) else None
-                if (
-                    tx_info.get("tx_id") == result.tx_id
-                    and tx_info.get("confirmed") is True
-                    and isinstance(receipt, dict)
-                    and receipt.get("tx_id") == result.tx_id
-                    and receipt.get("accepted") is True
-                    and isinstance(header, dict)
-                    and type(header.get("height")) is int
-                    and header["height"] > 0
-                ):
-                    finality_receipt = receipt
-                    finalized = True
-                    break
+            finality_receipt = _accepted_receipt(client.tx(result.tx_id), result.tx_id)
+            if finality_receipt is not None:
+                finalized = True
+                break
         except Exception:
             pass
 
