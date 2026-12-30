@@ -1,0 +1,196 @@
+[
+ {
+  "payment": "old client, plain",
+  "block": 2,
+  "submit": "mempool_submit_signed_transfer_finality",
+  "tx_id": "b0b0b50e1377e788be6991ecbd4a459688705c58c94bd4db1863eca3afe2c5b78333e2bd0a839671838e1086d76c03bf",
+  "first_reply": {
+   "finality is": "one report",
+   "has local_hot_finality": false,
+   "names this payment": true,
+   "confirmed": true,
+   "receipt accepted": true,
+   "receipt code": "accepted",
+   "height": 2,
+   "precommit votes": 4,
+   "votes needed": 3,
+   "round_ok": false,
+   "certified_sends_deferred": true
+  },
+  "calls_after_first_reply": [
+   "tx"
+  ],
+  "answered_after_first_reply": 1,
+  "seconds_from_first_reply_to_exit": 2.15,
+  "exit": 0,
+  "ok": true,
+  "result": {
+   "finalized": true,
+   "pending": false,
+   "finality_timeout": false,
+   "confirmation": "rpc_confirmed"
+  },
+  "stderr": ""
+ },
+ {
+  "payment": "fixed client, plain",
+  "block": 3,
+  "submit": "mempool_submit_signed_transfer_finality",
+  "tx_id": "e8585d8464a4bdd539b7a2e34dd5a3c4acb8f8d5d1cdf6f662c65ce3dc81ed1df213c2e99d967324dccafbbe66d31033",
+  "first_reply": {
+   "finality is": "one report",
+   "has local_hot_finality": false,
+   "names this payment": true,
+   "confirmed": true,
+   "receipt accepted": true,
+   "receipt code": "accepted",
+   "height": 3,
+   "precommit votes": 4,
+   "votes needed": 3,
+   "round_ok": false,
+   "certified_sends_deferred": true
+  },
+  "calls_after_first_reply": [],
+  "answered_after_first_reply": 0,
+  "seconds_from_first_reply_to_exit": 0.03,
+  "exit": 0,
+  "ok": true,
+  "result": {
+   "finalized": true,
+   "pending": false,
+   "finality_timeout": false,
+   "confirmation": "rpc_confirmed"
+  },
+  "stderr": ""
+ },
+ {
+  "payment": "old client, memo",
+  "block": 4,
+  "submit": "mempool_submit_signed_payment_v2_finality",
+  "tx_id": "e02ba1b708e1af5d905c9a5955831d7ed80c3f204f46a3c8e3b6260a1944b762a6a0c715258df8938f9f236d2222f895",
+  "first_reply": {
+   "finality is": "one report",
+   "has local_hot_finality": false,
+   "names this payment": true,
+   "confirmed": true,
+   "receipt accepted": true,
+   "receipt code": "accepted",
+   "height": 4,
+   "precommit votes": 4,
+   "votes needed": 3,
+   "round_ok": false,
+   "certified_sends_deferred": true
+  },
+  "calls_after_first_reply": [
+   "tx"
+  ],
+  "answered_after_first_reply": 1,
+  "seconds_from_first_reply_to_exit": 2.3,
+  "exit": 0,
+  "ok": true,
+  "result": {
+   "finalized": true,
+   "pending": false,
+   "finality_timeout": false,
+   "confirmation": "rpc_confirmed"
+  },
+  "stderr": ""
+ },
+ {
+  "payment": "fixed client, memo",
+  "block": 5,
+  "submit": "mempool_submit_signed_payment_v2_finality",
+  "tx_id": "ac9788008e3c71f1618911389fafd6e3a8ad0b2d987ab6632acf79ae2d2d741d41e689ede94f2c163080ce8d94ad67d7",
+  "first_reply": {
+   "finality is": "one report",
+   "has local_hot_finality": false,
+   "names this payment": true,
+   "confirmed": true,
+   "receipt accepted": true,
+   "receipt code": "accepted",
+   "height": 5,
+   "precommit votes": 4,
+   "votes needed": 3,
+   "round_ok": false,
+   "certified_sends_deferred": true
+  },
+  "calls_after_first_reply": [],
+  "answered_after_first_reply": 0,
+  "seconds_from_first_reply_to_exit": 0.03,
+  "exit": 0,
+  "ok": true,
+  "result": {
+   "finalized": true,
+   "pending": false,
+   "finality_timeout": false,
+   "confirmation": "rpc_confirmed"
+  },
+  "stderr": ""
+ },
+ {
+  "payment": "old client, node paused after its first reply",
+  "block": 6,
+  "submit": "mempool_submit_signed_transfer_finality",
+  "tx_id": "522086d3b233afdc0f632ac052f526c0516ae54e5fd7989335a78faf51f0df32be0a083331b468fb3f7a68d2e0900709",
+  "first_reply": {
+   "finality is": "one report",
+   "has local_hot_finality": false,
+   "names this payment": true,
+   "confirmed": true,
+   "receipt accepted": true,
+   "receipt code": "accepted",
+   "height": 6,
+   "precommit votes": 4,
+   "votes needed": 3,
+   "round_ok": false,
+   "certified_sends_deferred": true
+  },
+  "calls_after_first_reply": [
+   "tx",
+   "tx",
+   "tx"
+  ],
+  "answered_after_first_reply": 0,
+  "seconds_from_first_reply_to_exit": 126.09,
+  "exit": 0,
+  "ok": true,
+  "result": {
+   "finalized": false,
+   "pending": true,
+   "finality_timeout": true,
+   "confirmation": "pending"
+  },
+  "stderr": "warning: finality not observed before --poll-timeout-seconds; transaction TX_ID may still finalize - poll it, do not resubmit"
+ },
+ {
+  "payment": "fixed client, node paused after its first reply",
+  "block": 7,
+  "submit": "mempool_submit_signed_transfer_finality",
+  "tx_id": "0241e4d16e06ff4cf9d304d77a1b0685f2eec52b52abad2f0e557a9231405c75302b2a850a6ecd85a77eb2cb7f5121f2",
+  "first_reply": {
+   "finality is": "one report",
+   "has local_hot_finality": false,
+   "names this payment": true,
+   "confirmed": true,
+   "receipt accepted": true,
+   "receipt code": "accepted",
+   "height": 7,
+   "precommit votes": 4,
+   "votes needed": 3,
+   "round_ok": false,
+   "certified_sends_deferred": true
+  },
+  "calls_after_first_reply": [],
+  "answered_after_first_reply": 0,
+  "seconds_from_first_reply_to_exit": 0.03,
+  "exit": 0,
+  "ok": true,
+  "result": {
+   "finalized": true,
+   "pending": false,
+   "finality_timeout": false,
+   "confirmation": "rpc_confirmed"
+  },
+  "stderr": ""
+ }
+]
