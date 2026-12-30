@@ -1,0 +1,105 @@
+name: send-inline-confirmation
+on:
+  push:
+    branches: [ci/send-inline-confirmation]
+permissions:
+  contents: read
+env:
+  UPSTREAM: b722f82c7d06a129113a1abfabc52b151c3fbfac
+  PR_HEAD: bb216cf68ba5d0fec62a4115aa96c48ad26a8228
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  PYTHONPATH: python
+defaults:
+  run:
+    shell: bash
+jobs:
+  pay:
+    name: The old and the fixed client pay through the same local chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0 # the full suite reads old commits, as in product-security-ci
+          persist-credentials: false
+      - name: Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: "Set up. Pull request bb216cf6 is one commit on upstream main b722f82c"
+        run: |
+          set -o pipefail
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PR_HEAD"
+          test "$(git rev-parse "$PR_HEAD^")" = "$UPSTREAM"
+          git fetch --quiet https://github.com/postfiatorg/postfiatl1v2 main
+          git merge-base --is-ancestor "$UPSTREAM" FETCH_HEAD
+          git diff --name-only "$UPSTREAM" "$PR_HEAD" | tee /dev/stderr | cmp - <(printf '%s\n' \
+            python/postfiat_rpc/wallet.py python/tests/fixtures/transfer_finality_submit_reply.json python/tests/test_wallet.py)
+          git worktree add --quiet --detach "$RUNNER_TEMP/old" "$UPSTREAM"
+          git worktree add --quiet --detach "$RUNNER_TEMP/fixed" "$PR_HEAD"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          python -m pip install --quiet --require-hashes -r requirements-test.txt
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo fetch --locked
+      - id: unit
+        name: Run the new test_wallet.py, with its recorded node reply, on both wallets
+        run: |
+          cp -r "$RUNNER_TEMP/fixed/python/tests" "$RUNNER_TEMP/new-tests"
+          set +e
+          for side in old fixed; do
+            cd "$RUNNER_TEMP/$side"
+            python -m pytest -q -p no:cacheprovider "$RUNNER_TEMP/new-tests/test_wallet.py" | tee "$RUNNER_TEMP/$side.txt"
+            echo "$side=${PIPESTATUS[0]}" | tee -a "$RUNNER_TEMP/exits.txt"
+            echo "$side=$(tail -1 "$RUNNER_TEMP/$side.txt")" >> "$GITHUB_OUTPUT"
+          done
+          printf 'old=1\nfixed=0\n' | cmp - "$RUNNER_TEMP/exits.txt" || exit 1
+          test "$(grep -c '^FAILED' "$RUNNER_TEMP/old.txt")" = 2 || exit 1
+          grep -q '^FAILED .*uses_the_confirmation_in_the_submit_reply' "$RUNNER_TEMP/old.txt" || exit 1
+      - name: "Real-reply test fails on the old wallet (${{ steps.unit.outputs.old }}) and passes on the fixed one (${{ steps.unit.outputs.fixed }})"
+        run: grep '^FAILED' "$RUNNER_TEMP/old.txt"
+      - name: Build the node and the signer
+        run: |
+          cargo build --locked -p postfiat-node -p postfiat-rpc-sdk --bin postfiat-node --bin postfiat-rpc-sdk
+          mkdir -p "$RUNNER_TEMP/old/target/debug"
+          ln -s "$PWD/target/debug/postfiat-node" "$PWD/target/debug/postfiat-rpc-sdk" "$RUNNER_TEMP/old/target/debug/"
+          git diff --quiet "$PR_HEAD" -- python scripts
+      - id: chain
+        name: Six payments on four local validators
+        run: |
+          python .github/send-inline-confirmation/pay_on_local_chain.py target/debug/postfiat-node "$RUNNER_TEMP/old" . "$RUNNER_TEMP/run"
+          python - "$RUNNER_TEMP/run/result.json" >> "$GITHUB_OUTPUT" <<'EOF'
+          import json, sys
+          for n, r in enumerate(json.load(open(sys.argv[1]))):
+              said = "finalized" if r["result"]["finalized"] else '"may still finalize"'
+              more, answered = len(r["calls_after_first_reply"]), r["answered_after_first_reply"]
+              reads = f"{more} more read{'s' if more > 1 else ''}, {answered} answered" if more else "no more reads"
+              print(f"p{n}={said} {r['seconds_from_first_reply_to_exit']} s after the confirmed reply, {reads}")
+          EOF
+      - name: "Later reads fail, old: ${{ steps.chain.outputs.p4 }}"
+        run: cat "$RUNNER_TEMP/run/result.json"
+      - name: "Later reads fail, fixed: ${{ steps.chain.outputs.p5 }}"
+        run: "true"
+      - name: "Plain, old: ${{ steps.chain.outputs.p0 }}"
+        run: "true"
+      - name: "Plain, fixed: ${{ steps.chain.outputs.p1 }}"
+        run: "true"
+      - name: "Memo, old: ${{ steps.chain.outputs.p2 }}. Fixed: ${{ steps.chain.outputs.p3 }}"
+        run: "true"
+      - id: suite
+        name: Run python -m pytest python/tests on the pull request's commit
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/fixed"
+          python -m pytest python/tests | tee "$RUNNER_TEMP/suite.txt"
+          echo "said=$(tail -1 "$RUNNER_TEMP/suite.txt" | tr -d '=' | xargs)" >> "$GITHUB_OUTPUT"
+      - name: "Full Python suite, fixed: ${{ steps.suite.outputs.said }}"
+        run: tail -1 "$RUNNER_TEMP/suite.txt"
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: result
+          path: |
+            ${{ runner.temp }}/run/result.json
+            ${{ runner.temp }}/run/first_reply.json
