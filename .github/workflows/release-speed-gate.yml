@@ -24,20 +24,22 @@ jobs:
       - name: Check out
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - id: files
         name: Fetch the run's record, its upload and its log
         run: |
           mkdir "$RUNNER_TEMP/out"; cd "$RUNNER_TEMP"
           gh api "$API/runs/$RUN/artifacts" > artifacts.json
-          gh api "$API/artifacts/$ARTIFACT/zip" > upload.zip
+          # The upload is a zip and the log has colour codes. The runner's gh refuses to write those out, so curl fetches both.
+          fetch() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/$API/$1"; }
+          fetch "artifacts/$ARTIFACT/zip" > upload.zip
           said=$(jq -r --argjson id "$ARTIFACT" '.artifacts[] | select(.id == $id) | .digest' artifacts.json)
           test "sha256:$(sha256sum upload.zip | cut -c1-64)" = "$said"
           unzip -q upload.zip -d out
           gh api "$API/runs/$RUN/jobs" > jobs.json
           jq -e --arg head "$HEAD" '.jobs | length == 1 and .[0].head_sha == $head and .[0].run_attempt == 1' jobs.json > /dev/null
-          gh api "$API/jobs/$(jq -r '.jobs[0].id' jobs.json)/logs" | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g' > log.txt
+          fetch "jobs/$(jq -r '.jobs[0].id' jobs.json)/logs" | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g' > log.txt
           echo "digest=$said" >> "$GITHUB_OUTPUT"
           echo "gate=$(jq -r '.jobs[0].steps[] | select(.name | startswith("Gate.")) | .conclusion' jobs.json)" >> "$GITHUB_OUTPUT"
       - id: again
