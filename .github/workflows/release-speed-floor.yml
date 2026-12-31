@@ -1,0 +1,164 @@
+name: release-speed-floor
+
+# scripts/release-speed-floor on six validators and the wallet proxy, all on this runner.
+# The times are those of one shared machine, not of a live network.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release-speed-floor.yml
+      - scripts/release-speed-floor*
+      - python/tests/test_release_speed_floor.py
+      - benchmarks/feature-payments/**
+      - "!benchmarks/feature-payments/results/**"
+      - docs/specs/payment-latency-v1.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to the same pull request cancels that pull request's older first-attempt runs.
+  # Every other run (manual, and any rerun) has its own group and is never cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+
+env:
+  COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  six-validators:
+    name: Release speed check, six validators and the proxy on one runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+      - name: Node 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+      - id: tests
+        name: Tests of the payment runner and of the check
+        run: |
+          mkdir "$RUNNER_TEMP/out"
+          npm ci --prefix wallet-proxy --no-audit --no-fund
+          node --test --test-reporter=tap benchmarks/feature-payments/run.test.mjs | tee "$RUNNER_TEMP/out/runner-tests.txt"
+          python3 -m unittest python/tests/test_release_speed_floor.py 2>&1 | tee "$RUNNER_TEMP/out/check-tests.txt"
+          echo "runner=$(sed -n 's/^# pass //p' "$RUNNER_TEMP/out/runner-tests.txt") of $(sed -n 's/^# tests //p' "$RUNNER_TEMP/out/runner-tests.txt")" >> "$GITHUB_OUTPUT"
+          echo "check=$(sed -n 's/^Ran \([0-9]*\) tests.*/\1/p' "$RUNNER_TEMP/out/check-tests.txt") $(tail -1 "$RUNNER_TEMP/out/check-tests.txt")" >> "$GITHUB_OUTPUT"
+      - name: "Build. Tests passed: runner ${{ steps.tests.outputs.runner }}, check ${{ steps.tests.outputs.check }}"
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo build --locked --release -p postfiat-node -p postfiat-rpc-sdk \
+            --features postfiat-node/new-devnet-accounts,postfiat-rpc-sdk/new-devnet-accounts \
+            --bin postfiat-node --bin postfiat-root-account --example validator_profile_network
+      - id: run
+        name: Send 10 payments to warm up, 50 for a floor, 50 to compare and 50 with a delay, and read the settings each time
+        run: |
+          NET="$RUNNER_TEMP/net" OUT="$RUNNER_TEMP/out"
+          exec > >(tee "$OUT/run.txt") 2>&1
+          net() { benchmarks/feature-payments/local-network "$NET" "$@"; }
+          pay() {
+            net pay "$OUT/$1" --count "$2" --release "$GITHUB_JOB" --commit "$COMMIT" \
+              --layout one-github-runner-six-validators --client-position beside-the-proxy "${@:3}"
+          }
+          # Reads the settings, judges them, and keeps the exit code and the four answers.
+          check() {
+            local name="$1" rules="$2" code=0
+            scripts/release-speed-floor read > "$OUT/$name.reading"
+            scripts/release-speed-floor --rules "$rules" judge --topology "$NET/topology.json" "${@:3}" "$OUT/$name.reading" \
+              > "$OUT/$name.txt" || code=$?
+            echo "$name $code" >> "$OUT/exits.txt"
+            for part in settings normal FastPay release; do
+              echo "${name}_$part=$(sed -n "s/^$part[^:]*: //p" "$OUT/$name.txt")" >> "$GITHUB_OUTPUT"
+            done
+            cat "$OUT/$name.txt"
+          }
+          net up --programs target/release
+          pay warm-up 10
+          pay first 50
+          check first scripts/release-speed-floor.json --payments "$OUT/first"
+          # This job's floor goes into a copy. The committed file keeps only floors with a source.
+          python3 - "$OUT" <<'PY'
+          import json, math, sys
+          from pathlib import Path
+          out = Path(sys.argv[1])
+          offer, = [line for line in (out / "first.txt").read_text().splitlines() if line.startswith("floor to add: ")]
+          floor = json.loads(offer.split(": ", 1)[1])
+          rules = json.loads(Path("scripts/release-speed-floor.json").read_text())
+          rules["floors"].append(floor)
+          (out / "floors-of-this-run.json").write_text(json.dumps(rules, indent=2) + "\n")
+          (out / "delay.txt").write_text(str(max(200, math.ceil(floor["median_ms"] / 4))))
+          PY
+          pay next 50
+          check next "$OUT/floors-of-this-run.json" --payments "$OUT/next"
+          net restart validator-3 POSTFIAT_VALIDATOR_TX_SHARE=
+          check missing "$OUT/floors-of-this-run.json"
+          net restart validator-3 POSTFIAT_VALIDATOR_TX_SHARE=Session
+          check misspelled "$OUT/floors-of-this-run.json"
+          net restart validator-3
+          sleep 6 # a process counts only if it started 5 seconds before the first payment
+          echo "delay=$(cat "$OUT/delay.txt")" >> "$GITHUB_OUTPUT"
+          net delay "$(cat "$OUT/delay.txt")"
+          pay delayed 50 --delayed
+          check delayed "$OUT/floors-of-this-run.json" --payments "$OUT/delayed"
+          net secrets "$OUT" | tee "$OUT/secrets.txt"
+          echo "secrets=$(cat "$OUT/secrets.txt")" >> "$GITHUB_OUTPUT"
+      - name: "First 50, a layout without a floor: ${{ steps.run.outputs.first_normal }}"
+        if: ${{ !cancelled() }}
+        run: cat "$RUNNER_TEMP/out/first.txt"
+      - name: "Next 50: ${{ steps.run.outputs.next_normal }}"
+        if: ${{ !cancelled() }}
+        run: cat "$RUNNER_TEMP/out/next.txt"
+      - name: "Settings, read from the running processes: ${{ steps.run.outputs.next_settings }}"
+        if: ${{ !cancelled() }}
+        run: cat "$RUNNER_TEMP/out/next.reading"
+      - name: "FastPay: ${{ steps.run.outputs.next_FastPay }}. Release check: ${{ steps.run.outputs.next_release }}"
+        if: ${{ !cancelled() }}
+        run: grep -h "^FastPay\|^release check" "$RUNNER_TEMP"/out/{first,next}.txt
+      - name: "One validator without the setting: ${{ steps.run.outputs.missing_settings }}"
+        if: ${{ !cancelled() }}
+        run: cat "$RUNNER_TEMP/out/missing.txt"
+      - name: "The setting misspelled: ${{ steps.run.outputs.misspelled_settings }}"
+        if: ${{ !cancelled() }}
+        run: cat "$RUNNER_TEMP/out/misspelled.txt"
+      - name: "Proxy ${{ steps.run.outputs.delay }} ms further each way: ${{ steps.run.outputs.delayed_normal }}"
+        if: ${{ !cancelled() }}
+        run: cat "$RUNNER_TEMP/out/delayed.txt"
+      - id: secrets
+        name: "Secrets: ${{ steps.run.outputs.secrets }}"
+        if: ${{ !cancelled() }}
+        run: benchmarks/feature-payments/local-network "$RUNNER_TEMP/net" secrets "$RUNNER_TEMP/out"
+      - name: "Gate. Red unless every answer above is the expected one and all 150 payments are different"
+        run: |
+          cd "$RUNNER_TEMP/out"
+          printf 'first 3\nnext 3\nmissing 1\nmisspelled 1\ndelayed 1\n' | diff - exits.txt
+          for name in first next delayed; do grep -qx 'settings: pass. 6 settings are on in 6 validators and 1 proxy' "$name.txt"; done
+          grep -q '^normal payments: not measured. no floor for one-github-runner-six-validators, ' first.txt
+          grep -q '^normal payments: pass. 50 payments, 50 different IDs, 0 failed, 0 without a time, ' next.txt
+          grep -qx 'settings: fail. validator-3: POSTFIAT_VALIDATOR_TX_SHARE is off' missing.txt
+          grep -qx 'settings: fail. validator-3: POSTFIAT_VALIDATOR_TX_SHARE has a value the node does not know (7 characters)' misspelled.txt
+          grep -q '^normal payments: fail. 50 payments, 50 different IDs, 0 failed, 0 without a time, .* more than 120%$' delayed.txt
+          for name in first next; do
+            grep -qx 'FastPay payments: not measured. FastPay is switched off until v2. proxy: FASTPAY_CERTIFY_ENABLED is on, read but not judged' "$name.txt"
+            grep -qx 'release check: not complete' "$name.txt"
+          done
+          test "$(cat {first,next,delayed}/samples.jsonl | grep '"step":"normal-payment"' | grep -o '"id":"[0-9a-f]\{96\}"' | sort -u | wc -l)" = 150
+          grep -q "folder's path are in 0 of " secrets.txt
+          git -C "$GITHUB_WORKSPACE" diff --exit-code -- scripts/release-speed-floor.json
+      - name: Upload
+        if: ${{ !cancelled() && steps.secrets.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-speed-floor
+          path: ${{ runner.temp }}/out
+      - name: Stop the network
+        if: always()
+        run: benchmarks/feature-payments/local-network "$RUNNER_TEMP/net" down

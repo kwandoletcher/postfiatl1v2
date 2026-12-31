@@ -32,6 +32,20 @@ For the other hop, start the proxy with `FASTPAY_TRAFFIC_LOG=1` (off by default)
 
 The clock starts at submission and stops at a matching accepted receipt. FastPay starts at the first vote request and ends at a verified quorum of distinct signed apply acknowledgements. Balance visibility is checked afterwards. The proxy's later committee reports give an upper bound on the block height of inclusion. Before spending a FastPay output, the runner waits separately for a quorum to report it in a block. Run a block producer on private chains. Resume after a timeout with the same command. Recovery by later block inclusion carries no FastPay latency.
 
+## Six validators on one machine
+
+`local-network` starts six validators, their RPC servers and the wallet proxy on this machine, with new keys and the settings of rule R4, and funds wallet 1. It uses loopback only. The `release-speed-floor` workflow runs [`scripts/release-speed-floor`](../../scripts/release-speed-floor) against it.
+
+```sh
+cargo build --locked --release -p postfiat-node -p postfiat-rpc-sdk \
+  --features postfiat-node/new-devnet-accounts,postfiat-rpc-sdk/new-devnet-accounts \
+  --bin postfiat-node --bin postfiat-root-account --example validator_profile_network
+benchmarks/feature-payments/local-network "$NET" up --programs target/release
+benchmarks/feature-payments/local-network "$NET" pay "$RUN_DIR" --count 50 \
+  --release main --commit "$REVISION" --layout "$LAYOUT" --client-position beside-the-proxy
+benchmarks/feature-payments/local-network "$NET" down
+```
+
 ## Call timings
 
 Add `--trace "$RUN_DIR/trace.jsonl"` to either route. Choose a new trace filename on restart. Each line records a call in completion order with its start sequence, method, start and end in milliseconds on the process clock, success and route refusal flags. Signing calls use a stable slot number per validator within the run. The trace keeps numeric proxy and validator timings, attempt counts and the number of apply acknowledgements. It omits RPC arguments, validator IDs, addresses, signatures and error text. A dry run can trace reads.

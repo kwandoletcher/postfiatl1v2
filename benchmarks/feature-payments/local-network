@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Six validators and the wallet proxy on this machine, for ./run and scripts/release-speed-floor.
+
+  local-network DIR up --programs target/release    make the keys and start everything
+  local-network DIR pay OUT --count 50 --release NAME --commit REV --layout NAME --client-position NAME
+  local-network DIR restart validator-3 [NAME=VALUE | NAME=]    restart one validator, with a changed or no setting
+  local-network DIR delay MS       wait MS in each direction in front of the proxy, for `pay --delayed`
+  local-network DIR secrets FILE...    look for the keys and the proxy's token in these files and folders
+  local-network DIR down           stop what this folder started
+
+Loopback only, with new keys in DIR. Never use them elsewhere. The programs are postfiat-node,
+postfiat-root-account and examples/validator_profile_network, built with new-devnet-accounts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+COUNT = 6
+CHAIN = "postfiat-local-payments"
+PEER_PORT, RPC_PORT, PROXY_PORT, DELAY_PORT = 28100, 28200, 28300, 28301
+SETTINGS = {
+    "POSTFIAT_VALIDATOR_TX_SHARE": "session", "POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT": "session",
+    "POSTFIAT_VALIDATOR_SESSION_HELLO": "v2", "POSTFIAT_VALIDATOR_ATTENDANCE_RELAY": "session",
+}
+
+
+class Network:
+    def __init__(self, folder: Path):
+        self.folder = folder.resolve()
+        self.wallets, self.logs = self.folder / "wallets", self.folder / "logs"
+        self.genesis, self.topology = self.folder / "profile/genesis.json", self.folder / "topology.json"
+        self.state_file = self.folder / "state.json"
+        self.state = json.loads(self.state_file.read_text()) if self.state_file.exists() else {"processes": {}}
+
+    def data(self, index: int) -> Path:
+        return self.folder / f"validator-{index}"
+
+    # Processes
+
+    def call(self, program: str, *arguments: object, timeout: int = 900) -> str:
+        result = subprocess.run([str(Path(self.state["programs"]) / program), *map(str, arguments)],
+                                capture_output=True, text=True, timeout=timeout, check=False)
+        if result.returncode:
+            reason = (result.stderr or result.stdout).split("usage:")[0].strip()[-600:]
+            raise SystemExit(f"{program} {arguments[0]} failed: {reason}")
+        return result.stdout
+
+    @staticmethod
+    def ticks(pid: int) -> str | None:
+        """When the process started, or None if it has ended."""
+        try:
+            fields = Path(f"/proc/{pid}/stat").read_text(errors="replace").rpartition(")")[2].split()
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        return None if fields[0] == "Z" else fields[19]
+
+    def spawn(self, name: str, command: list[object], env: dict[str, str]) -> None:
+        with (self.logs / f"{name}.log").open("a") as log:
+            process = subprocess.Popen([str(part) for part in command], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                       cwd=self.folder, start_new_session=True,
+                                       env={"PATH": os.environ["PATH"], "HOME": str(self.folder), **env})
+        self.state["processes"][name] = [process.pid, self.ticks(process.pid)]
+        self.state_file.write_text(json.dumps(self.state))
+
+    def wait(self, name: str, ready) -> None:
+        pid, started = self.state["processes"][name]
+        deadline = time.monotonic() + 300
+        while not ready():
+            if self.ticks(pid) != started or time.monotonic() > deadline:
+                log = (self.logs / f"{name}.log").read_text().split("usage:")[0].strip()
+                raise SystemExit(f"{name} did not start. Its log ends: {log[-600:]}")
+            time.sleep(0.1)
+
+    def stop(self, *names: str) -> None:
+        for name in names:
+            pid, started = self.state["processes"].pop(name, (0, None))
+            if started is None or self.ticks(pid) != started:
+                continue  # never signal a process that is not ours
+            os.kill(pid, signal.SIGTERM)
+            deadline = time.monotonic() + 15
+            while self.ticks(pid) == started and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if self.ticks(pid) == started:
+                os.kill(pid, signal.SIGKILL)
+        self.state_file.write_text(json.dumps(self.state))
+
+    @staticmethod
+    def listens(port: int) -> bool:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return True
+        except OSError:
+            return False
+
+    def start_validator(self, index: int, settings: dict[str, str]) -> None:
+        data, name = self.data(index), f"validator-{index}"
+        (data / "ready").unlink(missing_ok=True)
+        # The flags of deployment_key_file_transport_unit in crates/node/src/batch_snapshot.rs.
+        self.spawn(name, [
+            Path(self.state["programs"]) / "postfiat-node", "transport-validator-node", "--unsafe-devnet-file-signer",
+            "--data-dir", data, "--topology", self.topology, "--key-file", data / "validator_keys.json",
+            "--vote-dir", data / "transport_votes", "--bind-host", "127.0.0.1", "--max-connections", 10000,
+            "--timeout-ms", 90000, "--heartbeat-ms", 60000, "--view-timeout-ms", 120000, "--max-view-timeout-ms", 300000,
+            "--poll-ms", 250, "--round-timeout-ms", 60000,
+        ], {**settings, "POSTFIAT_PREWARM_SHIELDED_VERIFIER": "1", "POSTFIAT_TRANSPORT_VALIDATOR_READY_FILE": str(data / "ready")})
+        self.wait(name, (data / "ready").exists)
+
+    def start_rpc(self, index: int) -> None:
+        data, name = self.data(index), f"rpc-{index}"
+        self.spawn(name, [
+            Path(self.state["programs"]) / "postfiat-node", "rpc-serve", "--data-dir", data, "--spool-dir", data / "spool",
+            "--bind-host", "127.0.0.1", "--port", RPC_PORT + index, "--max-requests", 100000, "--timeout-ms", 30000,
+            "--child-timeout-ms", 30000, "--allow-owned-lane", "--allow-mempool-submit", "--allow-mempool-submit-finality",
+            "--max-mempool-submit-per-peer", 100000, "--max-mempool-submit-total", 100000, "--finality-topology", self.topology,
+            "--finality-key-file", data / "validator_keys.json", "--finality-proposal-key-file", data / "validator_keys.json",
+            "--finality-artifact-root", data / "finality", "--finality-timeout-ms", 30000,
+            "--finality-quorum-early-full-propagation", "--keep-alive",
+        ], {})
+        self.wait(name, lambda: self.listens(RPC_PORT + index))
+
+    def start_proxy(self) -> None:
+        self.spawn("proxy", ["node", REPO / "wallet-proxy/server.js"], {
+            "RPC_FLEET": ",".join(f"validator-{i}=127.0.0.1:{RPC_PORT + i}" for i in range(COUNT)),
+            "LISTEN_HOST": "127.0.0.1", "LISTEN_PORT": str(PROXY_PORT),
+            "ALLOWED_ORIGINS": f"http://127.0.0.1:{PROXY_PORT},http://127.0.0.1:{DELAY_PORT}",
+            "WALLET_PROXY_API_TOKEN": self.state["token"],
+            "PROPOSER_REFRESH_ENABLED": "true", "FASTPAY_CERTIFY_ENABLED": "true",
+        })
+        self.wait("proxy", lambda: self.listens(PROXY_PORT))
+
+    # Commands
+
+    def rpc(self, method: str, port: int = RPC_PORT, **params: object) -> dict:
+        for attempt in range(20):
+            with socket.create_connection(("127.0.0.1", port), timeout=180) as connection:
+                connection.sendall(json.dumps({"version": "postfiat-local-rpc-v1", "id": f"{method}-{attempt}",
+                                               "method": method, "params": params}).encode() + b"\n")
+                reply = json.loads(connection.makefile("rb").readline())
+            if reply.get("ok"):
+                return reply["result"]
+            # A quote right after a block can still meet the payment that the block holds.
+            if "stale pending" not in str(reply.get("error")):
+                break
+            time.sleep(0.5)
+        raise SystemExit(f"{method} failed: {str(reply.get('error'))[:300]}")
+
+    def up(self, programs: Path) -> None:
+        for port in (PROXY_PORT, DELAY_PORT, *(p + i for p in (PEER_PORT, RPC_PORT) for i in range(2 * COUNT))):
+            if self.listens(port):
+                raise SystemExit(f"port {port} is in use")
+        self.folder.mkdir(mode=0o700)
+        self.logs.mkdir()
+        self.wallets.mkdir()
+        self.state |= {"programs": str(programs.resolve()), "token": secrets.token_hex(24)}
+        self.call("examples/validator_profile_network", self.folder / "profile", "--keyed-testnet", CHAIN)
+        faucet_file = self.wallets / "faucet.json"
+        for index in range(COUNT):
+            data = self.data(index)
+            faucet = ["--faucet-account-file", self.data(0) / "faucet_account.json"] if index else ["--faucet-key-output", faucet_file]
+            self.call("postfiat-node", "init", "--genesis-file", self.genesis, "--data-dir", data, "--node-id", data.name, *faucet)
+            for role, name in (("active", "validator_keys.json"), ("link", "validator_link_keys.json")):
+                (data / name).touch(mode=0o600)
+                (data / name).write_bytes((self.folder / f"profile/{data.name}-{role}.json").read_bytes())
+        self.call("postfiat-node", "topology", "--genesis-file", self.genesis, "--base-port", PEER_PORT, "--rpc-base-port",
+                  RPC_PORT, "--hosts", ",".join(["127.0.0.1"] * COUNT), "--output", self.topology)
+        for index in range(COUNT):
+            self.start_validator(index, SETTINGS)
+        for index in range(COUNT):
+            self.start_rpc(index)
+        self.start_proxy()
+        # The faucet's balance is above what ./run can count exactly, so it pays wallet 1.
+        faucet = json.loads(faucet_file.read_text())
+        domain = [faucet["chain_id"], faucet["genesis_hex"], faucet["protocol_version"]]
+        for name in ("1", "2"):
+            self.call("postfiat-root-account", "create", *domain, self.wallets / f"root-{name}.json")
+            self.call("postfiat-root-account", "everyday", self.wallets / f"everyday-{name}.json", self.wallets / f"public-{name}")
+        everyday, consent, signed = (self.wallets / f"faucet-{name}.json" for name in ("everyday", "consent", "appointment"))
+        self.call("postfiat-root-account", "everyday", everyday, self.wallets / "public-faucet")
+        self.call("postfiat-root-account", "consent", *domain, faucet["address"], 0, everyday, consent)
+        operation = json.dumps({"operation": "appoint_everyday_key", **json.loads(consent.read_text())})
+        fee = self.rpc("asset_fee_quote", source=faucet["address"].lower(), operation_json=operation)["minimum_fee"]
+        self.call("postfiat-root-account", "appoint", *domain, faucet_file, consent, fee, signed)
+        self.rpc("mempool_submit_signed_asset_transaction_finality", signed_asset_transaction_json=signed.read_text())
+        first = json.loads((self.wallets / "root-1.json").read_text())["address"].lower()
+        quote = self.wallets / "quote.json"
+        quote.write_text(json.dumps(self.rpc("transfer_fee_quote", **{"from": faucet["address"].lower()}, to=first, amount=10**9)))
+        transfer = self.call("postfiat-node", "wallet-sign-transfer", "--key-file", everyday, "--account", faucet["address"],
+                             "--key-epoch", 1, "--quote-file", quote)
+        self.rpc("mempool_submit_signed_transfer_finality", signed_transfer_json=transfer)
+        print(f"{COUNT} validators and the wallet proxy run, wallet 1 has {self.rpc('account', address=first)['balance']} atoms")
+
+    def agree(self) -> None:
+        """Wait until every validator has the same last block. A new run has no earlier balance to compare with."""
+        deadline = time.monotonic() + 120
+        while len({self.rpc("status", RPC_PORT + i)["block_tip_hash"] for i in range(COUNT)}) != 1:
+            if time.monotonic() > deadline:
+                raise SystemExit("the validators do not agree on the last block")
+            time.sleep(0.2)
+
+    def pay(self, out: Path, delayed: bool, options: list[str]) -> int:
+        self.agree()
+        files = [part for i in "12" for kind in ("root", "everyday")
+                 for part in (f"--{kind}-{i}", str(self.wallets / f"{kind}-{i}.json"))]
+        command = [HERE / "run", "--proxy", f"ws://127.0.0.1:{DELAY_PORT if delayed else PROXY_PORT}", *files, "--source", "simulated",
+                   "--machines", "one machine", "--step", "normal-payment", "--max-fee-atoms", "20000",
+                   "--max-total-atoms", "5000000", "--out", out, *options]
+        return subprocess.run(command, env={**os.environ, "WALLET_PROXY_API_TOKEN": self.state["token"]}, check=False).returncode
+
+    def restart(self, name: str, changes: list[str]) -> None:
+        settings = dict(SETTINGS)
+        for change in changes:
+            setting, _, value = change.partition("=")
+            settings.pop(setting)
+            if value:
+                settings[setting] = value
+        index = int(name.removeprefix("validator-"))
+        self.stop(name)
+        self.start_validator(index, settings)
+        height = max(self.rpc("status", RPC_PORT + i)["block_height"] for i in range(COUNT))
+        self.wait(name, lambda: self.rpc("status", RPC_PORT + index)["block_height"] >= height)
+        print(f"{name} runs again at block {height}")
+
+    def delay(self, milliseconds: int) -> None:
+        self.stop("delay")
+        self.spawn("delay", [sys.executable, "-I", Path(__file__).resolve(), self.folder, "relay", milliseconds], {})
+        self.wait("delay", lambda: self.listens(DELAY_PORT))
+        print(f"{milliseconds} ms each way in front of the proxy")
+
+    def secrets(self, paths: list[Path]) -> int:
+        """Count the files that hold a key or the token. Nothing found is printed but the file's name."""
+        pid = self.state["processes"]["proxy"][0]
+        if self.state["token"].encode() not in Path(f"/proc/{pid}/environ").read_bytes():
+            raise SystemExit("the proxy does not have the token, so this would prove nothing")
+        needles = {self.state["token"].encode(), str(self.folder).encode()}
+        for file in [*self.wallets.glob("*.json"), *(self.folder / "profile").glob("*.json"), *self.folder.glob("validator-?/*keys.json")]:
+            for value in private_values(json.loads(file.read_text())):
+                needles.add(value.encode())
+        files = [f for path in paths for f in ([path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file()))]
+        found = [f.name for f in files if any(needle in f.read_bytes() for needle in needles)]
+        for name in found:
+            print(f"secret in {name}")
+        print(f"the token, {len(needles) - 2} keys and the folder's path are in {len(found)} of {len(files)} files")
+        return 1 if found or not files else 0
+
+
+def private_values(value: object, name: str = "") -> set[str]:
+    """Private keys, seeds and entropy, as text or as the numbers of a JSON list, also in hex."""
+    if isinstance(value, dict):
+        return set().union(*(private_values(child, key) for key, child in value.items()))
+    if any(word in name for word in ("private", "seed", "entropy", "secret")):
+        if isinstance(value, str) and len(value) >= 32:
+            return {value}
+        if isinstance(value, list) and len(value) >= 16 and all(type(n) is int for n in value):
+            return {bytes(value).hex(), ",".join(map(str, value)), ", ".join(map(str, value))}
+    if isinstance(value, list):
+        return set().union(*(private_values(child) for child in value))
+    return set()
+
+
+async def relay(milliseconds: float) -> None:
+    """Pass every chunk on after the delay, in both directions."""
+    async def pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        loop, queue = asyncio.get_running_loop(), asyncio.Queue()
+
+        async def send() -> None:
+            while (item := await queue.get()) is not None:
+                await asyncio.sleep(max(0.0, item[0] - loop.time()))
+                writer.write(item[1])
+                await writer.drain()
+            writer.close()
+
+        sending = asyncio.create_task(send())
+        while chunk := await reader.read(65536):
+            queue.put_nowait((loop.time() + milliseconds / 1000, chunk))
+        queue.put_nowait(None)
+        await sending
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        there = await asyncio.open_connection("127.0.0.1", PROXY_PORT)
+        await asyncio.gather(pump(reader, there[1]), pump(there[0], writer), return_exceptions=True)
+
+    async with await asyncio.start_server(serve, "127.0.0.1", DELAY_PORT) as server:
+        await server.serve_forever()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("folder", type=Path, metavar="DIR")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("up").add_argument("--programs", type=Path, required=True)
+    pay = commands.add_parser("pay")
+    pay.add_argument("out", type=Path)
+    pay.add_argument("--delayed", action="store_true")
+    restart = commands.add_parser("restart")
+    restart.add_argument("name", choices=[f"validator-{i}" for i in range(COUNT)])
+    restart.add_argument("changes", nargs="*")
+    commands.add_parser("delay").add_argument("milliseconds", type=int)
+    commands.add_parser("relay").add_argument("milliseconds", type=int)
+    commands.add_parser("secrets").add_argument("paths", type=Path, nargs="+")
+    commands.add_parser("down")
+    args, rest = parser.parse_known_args()
+    if rest and args.command != "pay":
+        parser.error(f"unknown: {' '.join(rest)}")
+    os.umask(0o077)
+    network = Network(args.folder)
+    if args.command == "up":
+        network.up(args.programs)
+    elif args.command == "pay":
+        return network.pay(args.out, args.delayed, rest)
+    elif args.command == "restart":
+        network.restart(args.name, args.changes)
+    elif args.command == "delay":
+        network.delay(args.milliseconds)
+    elif args.command == "relay":
+        asyncio.run(relay(args.milliseconds))
+    elif args.command == "secrets":
+        return network.secrets(args.paths)
+    else:
+        network.stop(*list(network.state["processes"]))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
