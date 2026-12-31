@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""The check release_speed_floor: rule R4 of docs/specs/payment-latency-v1.md.
+
+A release or a setting change is complete when the speed settings are on in the
+running processes and 50 payments of each kind went through at a median at most
+20% above the best earlier one on the same layout.
+
+First send the payments with benchmarks/feature-payments/run, with --layout and
+--client-position. Then, on every validator machine and on the proxy's machine:
+
+  sudo scripts/release-speed-floor read > "$(hostname).reading"
+
+Then on one machine, with all the readings:
+
+  scripts/release-speed-floor judge --topology topology.json \\
+      --payments RUN_DIR *.reading
+
+`read` finds the `transport-validator-node` processes and the wallet proxy and
+prints one line of JSON for each: its name, when it started, when it was read,
+the SHA-256 of its program, and for each setting whether it is on, off or a
+value the program does not know. It prints nothing else from a process. The
+proxy's environment also holds access tokens. A wrong value is given by its
+length only. For the proxy the program is its server.js as it is on disk.
+
+`judge` answers pass, fail or not measured for the settings, the normal payments
+and the FastPay payments. What is missing is never a pass. A process counts only
+if it started at least 5 seconds before the first payment and was read after the
+last one: then the same process ran through all of them. The clocks of the
+machines have to agree within those 5 seconds.
+
+The settings and the floors are in release-speed-floor.json beside this script.
+
+Exit codes of read:  0 every process found was read. 1 none was found, or one
+could not be read. 2 wrong usage.
+Exit codes of judge: 0 all three pass, the check is complete. 1 something failed.
+2 wrong usage, or a file that cannot be used. 3 nothing failed, but something was
+not measured.
+
+Python 3.10 or newer, standard library only. `read` needs Linux and the user
+that runs the process, or root.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from typing import Any
+
+READING_SCHEMA = "release-speed-reading-v1"
+RULES_SCHEMA = "release-speed-floor-rules-v1"
+RULES_FILE = Path(__file__).resolve().with_name("release-speed-floor.json")
+PROC = Path("/proc")
+NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+TRANSACTION_ID = re.compile(r"[0-9a-f]{96}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+CLOCK_MARGIN_S = 5
+SPACES = "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+RUST_SPACES = SPACES + "\x85"
+JAVASCRIPT_SPACES = SPACES + "\ufeff"
+KINDS = {"normal-payment": "normal payments", "fast-payment": "FastPay payments"}
+PASS, FAIL, NOT_MEASURED = "pass", "fail", "not measured"
+
+
+class Unusable(Exception):
+    """An input file that cannot be judged. Its text never comes from a process."""
+
+
+# --- read: what one machine runs ---------------------------------------------
+
+
+def setting_state(rule: dict[str, Any], raw: bytes | None) -> dict[str, Any]:
+    """The setting as the node or the proxy understands this value."""
+    unknown = {"state": "unknown", "length": len(raw or b"")}
+    try:
+        value = None if raw is None else raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return unknown
+    if value is not None:
+        unknown["length"] = len(value)
+    how = rule["read_as"]
+    if how == "number after a flag":
+        if value is None:
+            number = rule["default"]
+        else:
+            digits = value.removeprefix("+")
+            number = int(digits) if re.fullmatch(r"0*[0-9]{1,20}", digits, re.ASCII) else 0
+            if not 0 < number < 2**64:
+                return unknown
+        return {"state": "on" if number in rule["on"] else "off", "number": number}
+    if how == "exact word":
+        off = rule["off"]
+    elif how == "trimmed word":
+        off = [""]
+        value = None if value is None else value.strip(RUST_SPACES)
+    else:
+        value = None if value is None else value.strip(JAVASCRIPT_SPACES).lower()
+        rule = {"on": ["true", "1"]}
+        off = ["false", "0", ""]
+    if value is None or value in off:
+        return {"state": "off"}
+    return {"state": "on"} if value in rule["on"] else unknown
+
+
+def read_settings(rules: list[dict[str, Any]], environ: bytes, arguments: list[bytes]) -> dict[str, Any]:
+    """Only the settings of the rule. Every other name stays in this function."""
+    names = {rule["name"].encode() for rule in rules}
+    flags = {name for name in names if name.startswith(b"--")}
+    values: dict[bytes, bytes] = {}
+    for entry in environ.split(b"\0"):
+        name, equals, value = entry.partition(b"=")
+        if equals and name in names - flags:
+            values.setdefault(name, value)  # getenv takes the first one, and so does the node for a flag
+    for flag, value in zip(arguments, arguments[1:]):
+        if flag in flags:
+            values.setdefault(flag, value)
+    states = {rule["name"]: setting_state(rule, values.get(rule["name"].encode())) for rule in rules}
+    for rule in rules:
+        if states.get(rule.get("on_with"), {}).get("state") == "on":
+            states[rule["name"]] = {"state": "on"}
+    return states
+
+
+def inside(process: Path, path: bytes) -> Path:
+    """A path as the process sees it, also from a container."""
+    text = os.fsdecode(path)
+    return process / "root" / text.lstrip("/") if text.startswith("/") else process / "cwd" / text
+
+
+def process_kind(process: Path, arguments: list[bytes]) -> tuple[str, Path | None] | None:
+    """What runs here and the file that names it, or None for any other process."""
+    if len(arguments) > 1 and arguments[1] == b"transport-validator-node":
+        folder = next((value for flag, value in zip(arguments[2:], arguments[3:]) if flag == b"--data-dir"), None)
+        return "validator", inside(process, folder or b".postfiat/node0") / "node_state.json"
+    if arguments and os.path.basename(arguments[0]).startswith(b"node"):
+        for argument in arguments[1:]:
+            if os.path.basename(argument) == b"server.js":
+                script = inside(process, argument)
+                try:
+                    package = json.loads(script.with_name("package.json").read_text(encoding="utf-8"))
+                except PermissionError:
+                    return "proxy", None  # it may be the proxy, so it is reported and not left out
+                except (OSError, ValueError):
+                    return None
+                if isinstance(package, dict) and package.get("name") == "postfiat-wallet-proxy":
+                    return "proxy", script
+    return None
+
+
+def validator_name(state_file: Path) -> str | None:
+    """node_id of node_state.json, without the integrity line the node adds."""
+    text = re.sub(r"\npftmac1:[0-9a-f]{96}\s*\Z", "", state_file.read_text(encoding="utf-8"))
+    name = json.loads(text).get("node_id")
+    return name if isinstance(name, str) and NAME.fullmatch(name) else None
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def start_ticks(process: Path) -> int:
+    # Field 22. The program's name in field 2 can hold spaces and brackets.
+    return int((process / "stat").read_text(encoding="utf-8", errors="replace").rpartition(")")[2].split()[19])
+
+
+def stamp(seconds: float) -> str:
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def read_process(process: Path, rules: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The reading of one process, or None if it is neither a validator nor the proxy, or has ended."""
+    kind = None
+    name = None
+    try:
+        arguments = (process / "cmdline").read_bytes().split(b"\0")[:-1]
+        found = process_kind(process, arguments)
+        if found is None:
+            return None
+        kind, file = found
+        name = "proxy" if kind == "proxy" else None
+        if file is None:
+            raise PermissionError
+        name = name or validator_name(file)
+        ticks = start_ticks(process)
+        settings = read_settings([rule for rule in rules if rule["process"] == kind],
+                                 (process / "environ").read_bytes(), arguments[2:])
+        program = sha256_file(file if kind == "proxy" else process / "exe")
+        now = time.time()
+        uptime = float((PROC / "uptime").read_text().split()[0])
+        if start_ticks(process) != ticks:
+            return None
+    except (FileNotFoundError, ProcessLookupError):
+        if not process.exists():
+            return None
+        settings = None
+    except (OSError, ValueError, AttributeError):
+        settings = None
+    if settings is None or name is None:
+        return None if kind is None else {
+            "schema": READING_SCHEMA, "process": kind, "name": name, "unreadable": True}
+    return {
+        "schema": READING_SCHEMA, "process": kind, "name": name,
+        "started_at": stamp(now - uptime + ticks / os.sysconf("SC_CLK_TCK")), "read_at": stamp(now),
+        "program_sha256": program, "settings": settings,
+    }
+
+
+def read(rules: dict[str, Any]) -> int:
+    processes = sorted((p for p in PROC.iterdir() if p.name.isdecimal()), key=lambda p: int(p.name))
+    readings = [r for r in (read_process(p, rules["settings"]) for p in processes) if r]
+    readings.sort(key=lambda r: (r["process"] == "proxy", r["name"] or ""))
+    for reading in readings:
+        print(json.dumps(reading))
+    if not readings:
+        print("release-speed-floor: no validator and no wallet proxy runs here", file=sys.stderr)
+        return 1
+    blocked = sum("unreadable" in reading for reading in readings)
+    if blocked:
+        print(f"release-speed-floor: {blocked} of {len(readings)} processes could not be read. "
+              "Run this as root or as the user that runs them.", file=sys.stderr)
+        return 1
+    return 0
+
+
+# --- judge: all the readings and the payments ---------------------------------
+
+
+def parse_json(text: str) -> Any:
+    def refuse(constant: str) -> None:
+        raise ValueError(f"{constant} is not a number")
+    return json.loads(text, parse_constant=refuse)
+
+
+def load(path: Path, lines: bool = False) -> Any:
+    try:
+        text = path.read_text(encoding="utf-8")
+        return [parse_json(line) for line in text.splitlines() if line.strip()] if lines else parse_json(text)
+    except (OSError, ValueError) as error:
+        raise Unusable(f"{path.name}: {type(error).__name__}") from None
+
+
+def seconds(value: Any) -> float:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+
+
+def load_rules(path: Path) -> dict[str, Any]:
+    rules = load(path)
+    if not isinstance(rules, dict) or rules.get("schema") != RULES_SCHEMA:
+        raise Unusable(f"{path.name}: not {RULES_SCHEMA}")
+    return rules
+
+
+def load_topology(path: Path) -> tuple[str, list[str]]:
+    topology = load(path)
+    try:
+        names = [peer["node_id"] for peer in topology["peers"]]
+        if not names or len(set(names)) != len(names) or not all(NAME.fullmatch(name) for name in names):
+            raise ValueError
+        return topology["chain_id"], sorted(names)
+    except (KeyError, TypeError, ValueError):
+        raise Unusable(f"{path.name}: no list of different validators") from None
+
+
+def load_readings(paths: list[Path]) -> list[dict[str, Any]]:
+    readings = []
+    for path in paths:
+        for row in load(path, lines=True):
+            try:
+                if row["schema"] != READING_SCHEMA or row["process"] not in ("validator", "proxy"):
+                    raise ValueError
+                if row["name"] is not None and not NAME.fullmatch(row["name"]):
+                    raise ValueError
+                if row.get("unreadable") is not True:
+                    row["started"], row["read"] = seconds(row["started_at"]), seconds(row["read_at"])
+                    if not SHA256.fullmatch(row["program_sha256"]):
+                        raise ValueError
+                    for state in row["settings"].values():
+                        if state["state"] not in ("on", "off", "unknown") or not all(
+                                type(state.get(key, 0)) is int for key in ("length", "number")):
+                            raise ValueError
+            except (AttributeError, KeyError, TypeError, ValueError):
+                raise Unusable(f"{path.name}: not a reading of this check") from None
+            readings.append(row)
+    return readings
+
+
+def load_run(folder: Path) -> dict[str, Any]:
+    run = {"state": load(folder / "state.json"), "samples": load(folder / "samples.jsonl", lines=True),
+           "measurements": load(folder / "measurements.jsonl", lines=True)}
+    try:
+        if "pending" not in run["state"]:
+            raise ValueError
+        for row in run["samples"]:
+            row["start"] = seconds(row["measured_at"])
+            for key in ("wait_ms", "balance_visible_ms"):
+                value = row.get(key)
+                if value is not None and (type(value) not in (int, float) or value < 0):
+                    raise ValueError
+            row["end"] = row["start"] + (row.get("balance_visible_ms") or row["wait_ms"] or 0) / 1000
+            if type(row["accepted"]) is not bool or not isinstance(row["id"], str) or not isinstance(row["step"], str):
+                raise ValueError
+        if len({row["step"] for row in run["measurements"]}) != len(run["measurements"]):
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise Unusable(f"{folder.name}: not a folder of benchmarks/feature-payments/run") from None
+    return run
+
+
+def nearest_rank_median(times: list[float]) -> float | None:
+    return sorted(times)[math.ceil(len(times) / 2) - 1] if times else None
+
+
+def decide(fails: list[str], gaps: list[str], good: str) -> tuple[str, list[str]]:
+    """A failure outranks a gap, and a gap is never a pass."""
+    return (FAIL, fails + gaps) if fails else (NOT_MEASURED, gaps) if gaps else (PASS, [good])
+
+
+def fault(rule: dict[str, Any], state: dict[str, Any]) -> str | None:
+    if state["state"] == "on":
+        return None
+    if state["state"] == "unknown":
+        program = "proxy" if rule["process"] == "proxy" else "node"
+        return f"{rule['name']} has a value the {program} does not know ({state.get('length', 0)} characters)"
+    if "number" in state:
+        return f"{rule['name']} is {state['number']}, not {rule['on'][0]}"
+    return f"{rule['name']} is off"
+
+
+def judge_settings(rules: dict[str, Any], part: str, names: list[str], readings: list[dict[str, Any]],
+                   samples: list[dict[str, Any]]) -> tuple[str, list[str]]:
+    wanted = [rule for rule in rules["settings"] if rule["part"] == part]
+    fails, gaps = [], []
+    for name in names if any(rule["process"] == "validator" for rule in wanted) else []:
+        count = sum(r["process"] == "validator" and r["name"] == name for r in readings)
+        if count != 1:
+            gaps.append(f"{name}: {'no reading' if count == 0 else f'{count} readings, one is needed'}")
+    if not any(r["process"] == "proxy" for r in readings):
+        gaps.append("proxy: no reading")
+    for reading in readings:
+        name = reading["name"] or f"a {reading['process']} without a readable name"
+        needed = [rule for rule in wanted if rule["process"] == reading["process"]]
+        if not needed:
+            continue
+        if reading["process"] == "validator" and reading["name"] and reading["name"] not in names:
+            gaps.append(f"{name}: not in the topology")
+        if reading.get("unreadable"):
+            gaps.append(f"{name}: its process could not be read")
+            continue
+        for rule in needed:
+            state = reading["settings"].get(rule["name"])
+            if state is None:
+                gaps.append(f"{name}: the reading does not have {rule['name']}")
+            elif fault(rule, state):
+                fails.append(f"{name}: {fault(rule, state)}")
+        if reading["started"] > reading["read"]:
+            gaps.append(f"{name}: it started after its reading")
+        elif samples and reading["started"] > min(row["start"] for row in samples) - CLOCK_MARGIN_S:
+            gaps.append(f"{name}: it started during or after the payments")
+        elif samples and reading["read"] < max(row["end"] for row in samples):
+            gaps.append(f"{name}: it was read before the last payment, read it again")
+    proxies = sum(r["process"] == "proxy" for r in readings)
+    machines = f"{proxies} proxy" + ("" if proxies == 1 else " processes")
+    if any(rule["process"] == "validator" for rule in wanted):
+        machines = f"{len(names)} validators and {machines}"
+    return decide(fails, gaps, f"{len(wanted)} setting{' is' if len(wanted) == 1 else 's are'} on in {machines}")
+
+
+def judge_payments(rules: dict[str, Any], kind: str, chain: str, names: list[str], run: dict[str, Any] | None
+                   ) -> tuple[str, list[str], dict[str, Any] | None]:
+    """The verdict, its reasons and the floor this series offers, if it is fit to be one."""
+    if run is None:
+        return NOT_MEASURED, ["no payments were given"], None
+    rows = [row for row in run["samples"] if row["step"] == kind]
+    meta = next((row for row in run["measurements"] if row["step"] == kind), None)
+    if not rows or meta is None:
+        return NOT_MEASURED, [f"the run has no {KINDS[kind]}"], None
+    first = {row["id"]: row for row in reversed(rows)}  # a payment sent again is not a second sample
+    refused = sum(not row["accepted"] for row in rows)
+    untimed = sum(row["accepted"] and row["wait_ms"] is None for row in rows)
+    needed = rules["payments_needed"]
+    fails = [f"{refused} of {len(rows)} payments failed"] if refused else []
+    gaps = []
+    if run["state"]["pending"] is not None:
+        gaps.append("one payment has no known result yet, resume the run")
+    if len(first) < needed:
+        gaps.append(f"{len(first)} different payments, {needed} are needed")
+    if not all(TRANSACTION_ID.fullmatch(row["id"]) for row in rows):
+        gaps.append("the payments are not listed by transaction ID")
+    if untimed:
+        gaps.append(f"payments without a time: {untimed}, and those are often the slow ones")
+    if (meta.get("network"), meta.get("validators")) != (chain, len(names)):
+        gaps.append("the payments and the topology are not of the same network")
+    timed = [row["wait_ms"] for row in rows if row["accepted"] and row["wait_ms"] is not None]
+    if (meta.get("tries"), meta.get("confirmed"), (meta.get("wait_ms") or {}).get("p50")) != (
+            len(rows), len(rows) - refused, nearest_rank_median(timed)):
+        gaps.append("samples.jsonl and measurements.jsonl do not agree")
+    place = (meta.get("layout"), meta.get("client_position"))
+    if not all(place):
+        gaps.append("the run does not name its layout and the client's position")
+    if fails or gaps:
+        return *decide(fails, gaps, ""), None
+    median = nearest_rank_median([row["wait_ms"] for row in first.values()])
+    counts = f"{len(rows)} payments, {len(first)} different IDs, 0 failed, 0 without a time, median {median / 1000:.3f} s"
+    where = f"{place[0]}, client {place[1]}, {len(names)} validators"
+    floors = [f for f in rules["floors"] if (f["layout"], f["client_position"], f["validators"], f["payment"])
+              == (*place, len(names), kind)]
+    offer = {"layout": place[0], "client_position": place[1], "validators": len(names), "payment": kind,
+             "median_ms": median, "payments": len(first), "provisional": False,
+             "source": f"release {meta.get('release')}, commit {meta.get('commit')}, measured {rows[0]['measured_at']}"}
+    if not floors:
+        return NOT_MEASURED, [f"no floor for {where}", counts], offer
+    floor = min(floors, key=lambda f: f["median_ms"])
+    limit = 100 + rules["slower_allowed_percent"]
+    kept = f"provisional floor of {floor['payments']} payments" if floor["provisional"] else "floor"
+    reason = f"{counts}, {median / floor['median_ms']:.1%} of the {kept} {floor['median_ms'] / 1000:.3f} s"
+    # Tenths of a millisecond, as whole numbers: exactly 120% still passes.
+    if round(median * 10) * 100 > round(floor["median_ms"] * 10) * limit:
+        return FAIL, [f"{reason}, more than {limit}%"], None
+    return PASS, [reason], offer if floor["provisional"] or median < floor["median_ms"] else None
+
+
+def worst(verdicts: list[str]) -> str:
+    return next(v for v in (FAIL, NOT_MEASURED, PASS) if v in verdicts)
+
+
+def judge(rules: dict[str, Any], topology: Path, paths: list[Path], payments: Path | None) -> int:
+    chain, names = load_topology(topology)
+    readings = load_readings(paths)
+    run = None if payments is None else load_run(payments)
+    samples = run["samples"] if run else []
+    settings = judge_settings(rules, "settings", names, readings, samples)
+    normal, normal_reasons, offer = judge_payments(rules, "normal-payment", chain, names, run)
+    offers = [offer]
+    if rules["fastpay"]["on"]:
+        certify = judge_settings(rules, "fastpay", names, readings, samples)
+        fast, reasons, offer = judge_payments(rules, "fast-payment", chain, names, run)
+        fast = worst([certify[0], fast])
+        reasons = certify[1] + reasons
+        offers.append(offer)
+    else:
+        fast, reasons = NOT_MEASURED, [rules["fastpay"]["reason"]] + [
+            f"{reading['name']}: {fault(rule, state) or rule['name'] + ' is on'}, read but not judged"
+            for reading in readings for rule in rules["settings"]
+            if rule["part"] == "fastpay" and (state := reading.get("settings", {}).get(rule["name"]))]
+    results = [("settings", *settings), (KINDS["normal-payment"], normal, normal_reasons),
+               (KINDS["fast-payment"], fast, reasons)]
+    for part, verdict, why in results:
+        print(f"{part}: {verdict}. {'. '.join(why)}")
+    overall = worst([verdict for _, verdict, _ in results])
+    print("release check: " + ("complete" if overall == PASS else "failed" if overall == FAIL else "not complete"))
+    for offer in offers:
+        if offer and settings[0] == PASS:
+            print("floor to add: " + json.dumps(offer))
+    for reading in sorted(readings, key=lambda r: (r["process"] == "proxy", r["name"] or "")):
+        if not reading.get("unreadable"):
+            states = ", ".join(f"{rule['name']} " + (str(s["number"]) if "number" in s else s["state"])
+                               for rule in rules["settings"] if (s := reading["settings"].get(rule["name"])))
+            print(f"read {reading['name']}: started {reading['started_at']}, read {reading['read_at']}, "
+                  f"program {reading['program_sha256']}, {states}")
+    return {PASS: 0, FAIL: 1, NOT_MEASURED: 3}[overall]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="release-speed-floor", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rules", type=Path, default=RULES_FILE, metavar="FILE",
+                        help="settings and floors, by default release-speed-floor.json beside this script")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("read", help="read the settings from the processes of this machine")
+    judging = commands.add_parser("judge", help="judge all readings and the payments")
+    judging.add_argument("--topology", type=Path, required=True, metavar="FILE",
+                         help="the network's topology.json, which names every validator")
+    judging.add_argument("--payments", type=Path, metavar="DIR", help="output folder of benchmarks/feature-payments/run")
+    judging.add_argument("readings", type=Path, nargs="+", metavar="READING", help="output of read, one file per machine")
+    args = parser.parse_args(argv)
+    try:
+        rules = load_rules(args.rules)
+        if args.command == "read":
+            return read(rules)
+        return judge(rules, args.topology, args.readings, args.payments)
+    except Unusable as error:
+        print(f"release-speed-floor: {error}", file=sys.stderr)
+        return 2
+    except Exception as error:  # noqa: BLE001 - the text could hold what a process keeps secret
+        print(f"release-speed-floor: stopped by {type(error).__name__}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

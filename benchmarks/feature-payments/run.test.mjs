@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import test from 'node:test';
 import { appointmentId, transferId } from './ids.mjs';
 import { results, summary } from './results.mjs';
@@ -141,6 +141,40 @@ test('count, one appointment, matching receipt only and idempotent rerun', async
   assert.equal(f.log.filter(m => m === 'receipts').length, 3);
   assert.equal(f.log.filter(m => m.startsWith('mempool_')).length, 4);
   assert.equal((await f.start({ count: 4 })).code, 1);
+});
+
+test('the layout and the client position stay with a run', async t => {
+  const f = await fixture(t);
+  const extra = ['--layout', 'six-in-one-place', '--client-position', 'beside-the-proxy'];
+  for (let i = 0; i < 2; i++) assert.equal((await f.start({ extra })).code, 0);
+  const [row] = f.rows('measurements');
+  assert.deepEqual([row.layout, row.client_position], [extra[1], extra[3]]);
+  const before = f.log.filter(m => m.startsWith('mempool_')).length;
+  for (const changed of [[], ['--layout', 'other', ...extra.slice(2)], [...extra.slice(0, 3), 'far-away']]) {
+    const refused = await f.start({ extra: changed });
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /Run settings or wallet pair changed/);
+  }
+  for (const wrong of [extra.slice(0, 2), extra.slice(2), [...extra.slice(0, 3), 'far away'], ['--layout', '', ...extra.slice(2)]]) {
+    const refused = await f.start({ extra: wrong });
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /Give --layout and --client-position together/);
+  }
+  assert.equal(f.log.filter(m => m.startsWith('mempool_')).length, before);
+});
+
+test('a run from before the layout fields still resumes', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.start()).code, 0);
+  const identity = { domain, addresses: pair.map(w => w.address), count: 1, series: ['normal-payment'],
+    amount: 2000, wrap: 20000, maxFee: 1000, maxTotal: 100000 };
+  const meta = { source: 'simulated', release: 'test', commit: '1234567', machines: 'one machine',
+    network: domain.chain_id, validators: 6 };
+  const old = createHash('sha256').update(JSON.stringify([identity, meta])).digest('hex');
+  assert.equal(JSON.parse(readFileSync(join(f.out, 'state.json'))).fingerprint, old);
+  const [row] = f.rows('measurements');
+  assert(!('layout' in row) && !('client_position' in row));
+  assert.equal((await f.start()).code, 0);
 });
 
 // Read 1 or 2 sees the payment. The next ones are the sender, the recipient and the quote.

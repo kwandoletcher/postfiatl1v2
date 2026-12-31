@@ -231,6 +231,32 @@ scripts/postfiat-safe-rollout apply-next --state-file "$STATE"
 2. Compare the latest finalized state and storage version with the approved recovery record. Keep affected services stopped if compatibility is uncertain. Do not rewind signer state or restore a binary across an incompatible migration.
 3. For a compatible restore, use the stage’s recorded files and startup order. Verify the running hashes and signer continuity, then require peer agreement on height, tip and state root before authorizing another host.
 
+## Speed check
+
+A release or a setting change is complete only when rule R4 of the [payment latency spec](specs/payment-latency-v1.md) holds. The speed settings are on in the running processes, and 50 payments of each kind went through at a median at most 20% above the best earlier one on the same layout. `scripts/release-speed-floor` checks this. It needs Python 3.10 or newer and `release-speed-floor.json` beside it.
+
+1. Send 50 payments with `benchmarks/feature-payments/run --step normal-payment --count 50`. Add `--layout` and `--client-position`, with the names of the floor in `scripts/release-speed-floor.json`. Use a new name for a new layout. The file starts with the four floors of R4's table. A faster run that is only reported elsewhere, such as the one in the [handoff of 28 December](handoffs/2026-12-28___goodalexander__release_17_1_live_payment_speed_floor_and_the_overnight_test.md), is not in it. Add that one first, or a slower release can pass.
+2. After the last payment, read the settings on every validator host and on the proxy's host. Run the reader as root or as the user of the service. It prints the settings, the validator's name, the times and the program hash. It never prints another variable, a path or a wrong value. Keep one reading per process, the latest. A reading does not name its network, so take it only on the hosts of that topology.
+
+```sh
+sudo scripts/release-speed-floor read > "$(hostname).reading"
+```
+
+3. Bring the readings to one machine and judge them. `topology.json` says which validators must be there. The clocks of the machines have to agree within 5 seconds, because the check compares start, payment and reading times.
+
+```sh
+scripts/release-speed-floor judge --topology topology.json --payments "$RUN_DIR" ./*.reading
+```
+
+| Exit | Meaning | Immediate operator action |
+| --- | --- | --- |
+| 0 | Settings, normal payments and FastPay all pass | The check is complete. |
+| 1 | Something failed | The line names the validator and the setting, or gives the median and the floor. Repair it and start again at step 1. |
+| 2 | Wrong usage or an unusable file | Correct the input. |
+| 3 | Nothing failed, but something was not measured | Not a pass. The line says what is missing. While FastPay is switched off, a healthy release ends here. |
+
+4. A line `floor to add` offers this run as the first or a faster floor. Add it to `scripts/release-speed-floor.json` in a reviewed change and keep the run's files.
+
 ## Configuration and observation
 
 **Peer comparison.** On each validator host set `DATA` to its actual data directory and `NODE_BIN` to the verified installed executable. Set `REPORT` to a fresh protected output path. Use the corresponding trusted executable for a replica.
