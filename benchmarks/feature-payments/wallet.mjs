@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { randomBytes } from 'node:crypto';
 import * as wasm from '../../wallet-extension/wasm/postfiat_wallet_wasm.js';
 import { appointmentId, transferId, depositId } from './ids.mjs';
-import { check, Failure } from './rpc.mjs';
+import { check, Failure, steady } from './rpc.mjs';
 import verification from '../../wallet-proxy/fastpay-verification.js';
 import { fastSteps } from './timing.mjs';
 
@@ -75,7 +75,7 @@ export async function appointment({ call, wallets, domain, budget }, index, bala
   const operation = { operation: 'appoint_everyday_key', account: w.address, epoch: 0,
     everyday_public_key_base64: Buffer.from(w.publicKey, 'hex').toString('base64'),
     consent_signature_base64: Buffer.alloc(CONSENT_BYTES).toString('base64') };
-  const q = await call('asset_fee_quote', { source: w.address, operation_json: JSON.stringify(operation) });
+  const q = await steady(() => call('asset_fee_quote', { source: w.address, operation_json: JSON.stringify(operation) }));
   sameDomain(domain, q);
   check(q.source === w.address && q.sequence === 1 && q.operation?.operation === operation.operation &&
     q.sender_meets_reserve_after_fee, 'Cannot appoint this everyday key');
@@ -88,7 +88,7 @@ export async function appointment({ call, wallets, domain, budget }, index, bala
 
 export async function normal({ call, wallets: [from, to], domain, budget, amount }, a, b) {
   const payment = { from: from.address, to: to.address, amount };
-  const q = await call('transfer_fee_quote', payment);
+  const q = await steady(() => call('transfer_fee_quote', payment), reply => reply.sequence === a.sequence + 1);
   sameDomain(domain, q);
   check(q.from === payment.from && q.to === payment.to && q.amount === amount &&
     q.sequence === a.sequence + 1 && q.sender_meets_reserve_after_transfer, 'Invalid or unfunded transfer quote');

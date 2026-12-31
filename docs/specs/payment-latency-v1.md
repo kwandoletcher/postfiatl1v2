@@ -171,13 +171,15 @@ The five-sample rows are provisional floors. Replace each with the first 50-paym
 | Validator | `POSTFIAT_VALIDATOR_TX_SHARE=session`, `POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT=session`, `POSTFIAT_VALIDATOR_SESSION_HELLO=v2`, `POSTFIAT_VALIDATOR_ATTENDANCE_RELAY=session`, `--poll-ms 250` |
 | Proxy | `PROPOSER_REFRESH_ENABLED=true`, `FASTPAY_CERTIFY_ENABLED=true` |
 
+`scripts/release-speed-floor.json` holds these two tables for the check. Change both together.
+
 Enable `POSTFIAT_VALIDATOR_TX_SHARE=session` only after every active validator accepts session copies. `POSTFIAT_VALIDATOR_FAST_FORWARD`, `FASTPAY_OUTBOX_WAL_ENABLED` and `L1_GATEWAY_PARALLEL` need a paired measurement before this table requires them.
 
 ## 7. Rule → code → test
 
 | Rules | Code or evidence | Named test and pass condition |
 |---|---|---|
-| R4 | running process environments, `benchmarks/feature-payments/run` | release_speed_floor (to be written; until then the operator runs both series and keeps the output) compares 50 normal and 50 FastPay payments with the R4 table and fails above 120% of the best median |
+| R4 | `scripts/release-speed-floor`, `benchmarks/feature-payments/run` | release_speed_floor reads the settings from the running processes, compares 50 normal and 50 FastPay payments with the R4 table and fails above 120% of the best median. A missing reading, payment or floor is not measured and never a pass. [How to run it](../release-process.md#speed-check) |
 | C1–C3, W3 | `benchmarks/feature-payments/run.test.mjs`, `wallet-proxy/rpc-routing.js` | durable_certificate_clock separates CERT, APPLY and accepted L1 |
 | C4, P1–P2, W7 | placement manifest and retained per-hop trace | fixed_placement_matrix accounts for ≥90% of each median |
 | W1 | `wallet-proxy/fastpay-rpc-v2-client.js` | order_not_cached sends exactly one full retry |

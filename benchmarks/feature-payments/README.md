@@ -20,7 +20,9 @@ benchmarks/feature-payments/run --proxy "$PROXY_URL" \
 
 ## Restart and results
 
-Use a fresh output directory for a new run. Resume with the same directory, wallets, network, limits and series. Keep all files together. The runner saves the transaction ID or FastPay lock before sending and saves the certificate digest before apply. A lost reply triggers lookup. An unresolved ID, missing quorum or balance mismatch stops progress without resubmitting. Before apply, an interrupted vote can resume only for the identical lock ID after checking for an existing certificate. An expired order needs independent recovery. An explicit negative receipt stops the series.
+Use a fresh output directory for a new run. Resume with the same directory, wallets, network, limits and series. Keep all files together. The runner saves the transaction ID or FastPay lock before sending and saves the certificate digest before apply. A lost reply triggers lookup. After a block the runner asks again, for ten seconds at most, while a validator still gives the old balance or sequence, or refuses a quote over the last payment. Then it stops before sending, and the run can be resumed. An unresolved ID, missing quorum or balance mismatch stops progress without resubmitting. Before apply, an interrupted vote can resume only for the identical lock ID after checking for an existing certificate. An expired order needs independent recovery. An explicit negative receipt stops the series.
+
+Name where the run took place with `--layout NAME --client-position NAME`, for example `--layout six-validators-new-jersey-proxy --client-position beside-the-proxy`. Give both or neither. Both names go into every line of `measurements.jsonl`. A run keeps them when it is resumed and refuses other names. [`scripts/release-speed-floor`](../../scripts/release-speed-floor) compares a run only with a floor of the same layout, client position and number of validators. Runs without the names still resume, but they cannot be compared.
 
 `measurements.jsonl` and standard output contain one `feature-measurement-v1` line per attempted step with a final result. Nearest-rank percentiles use confirmed, timed results. Setup is separate in `samples.jsonl`. A mixed fee or missing timing is null. `state.json` stores the cursor, gross total and any unresolved operation.
 
@@ -29,6 +31,20 @@ Each sample's `client_proxy` counts UTF-8 bytes in the original WebSocket messag
 For the other hop, start the proxy with `FASTPAY_TRAFFIC_LOG=1` (off by default). Sum `fastpay_traffic` log lines by `lock_id` matching the FastPay sample's `id`, after replication finishes. Each line counts one sign or apply attempt, including retries. JSON includes the newline, V2 includes the five-byte header before TLS. V2 codes 1, 2 and 3 mean sign, votes-only apply and full-order fallback. An unanswered write has zero exchanges. Keep logs private because the lock ID links requests. Background reads and convergence checks are outside these totals.
 
 The clock starts at submission and stops at a matching accepted receipt. FastPay starts at the first vote request and ends at a verified quorum of distinct signed apply acknowledgements. Balance visibility is checked afterwards. The proxy's later committee reports give an upper bound on the block height of inclusion. Before spending a FastPay output, the runner waits separately for a quorum to report it in a block. Run a block producer on private chains. Resume after a timeout with the same command. Recovery by later block inclusion carries no FastPay latency.
+
+## Six validators on one machine
+
+`local-network` starts six validators, their RPC servers and the wallet proxy on this machine, with new keys and the settings of rule R4, and funds wallet 1. It uses loopback only. The `release-speed-floor` workflow runs [`scripts/release-speed-floor`](../../scripts/release-speed-floor) against it.
+
+```sh
+cargo build --locked --release -p postfiat-node -p postfiat-rpc-sdk \
+  --features postfiat-node/new-devnet-accounts,postfiat-rpc-sdk/new-devnet-accounts \
+  --bin postfiat-node --bin postfiat-root-account --example validator_profile_network
+benchmarks/feature-payments/local-network "$NET" up --programs target/release
+benchmarks/feature-payments/local-network "$NET" pay "$RUN_DIR" --count 50 \
+  --release main --commit "$REVISION" --layout "$LAYOUT" --client-position beside-the-proxy
+benchmarks/feature-payments/local-network "$NET" down
+```
 
 ## Call timings
 

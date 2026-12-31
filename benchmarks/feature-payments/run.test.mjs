@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import test from 'node:test';
 import { appointmentId, transferId } from './ids.mjs';
 import { results, summary } from './results.mjs';
@@ -47,14 +47,31 @@ async function fixture(t, options = {}) {
   const receipts = new Map();
   let child;
   const [a, b] = accounts;
+  let old, reads = 0, { behind: late } = options;
   ws.on('connection', socket => socket.on('message', data => {
     const { method, params, id } = JSON.parse(data);
     log.push(method);
+    if (method.startsWith('mempool_')) {
+      old = structuredClone(accounts);
+      reads = 0;
+    }
+    // Once, the answer of a validator that has not applied the last block yet.
+    const behind = ['account', 'transfer_fee_quote'].includes(method) && old &&
+      (++reads === late || (options.stuck && reads > 2));
+    if (behind) {
+      log.push('behind');
+      late = 0;
+    }
+    const refusals = options.refusals?.[method];
+    if (refusals?.length) {
+      const error = { code: 'rpc_' + method + '_failed', message: refusals.shift() };
+      return socket.send(JSON.stringify({ id, ok: false, error }));
+    }
     let result;
     if (method === 'status') result = { ...domain, validator_count: 6, block_height: 10 };
-    else if (method === 'account') result = accounts.find(row => row.address === params.address);
+    else if (method === 'account') result = (behind ? old : accounts).find(row => row.address === params.address);
     else if (method === 'transfer_fee_quote') {
-      result = { ...domain, ...params, minimum_fee: 40, sequence: a.sequence + 1,
+      result = { ...domain, ...params, minimum_fee: 40, sequence: (behind ? old : accounts)[0].sequence + 1,
         sender_meets_reserve_after_transfer: true };
     } else if (method === 'asset_fee_quote') {
       result = { ...domain, source: params.source, operation: JSON.parse(params.operation_json),
@@ -124,6 +141,77 @@ test('count, one appointment, matching receipt only and idempotent rerun', async
   assert.equal(f.log.filter(m => m === 'receipts').length, 3);
   assert.equal(f.log.filter(m => m.startsWith('mempool_')).length, 4);
   assert.equal((await f.start({ count: 4 })).code, 1);
+});
+
+test('the layout and the client position stay with a run', async t => {
+  const f = await fixture(t);
+  const extra = ['--layout', 'six-in-one-place', '--client-position', 'beside-the-proxy'];
+  for (let i = 0; i < 2; i++) assert.equal((await f.start({ extra })).code, 0);
+  const [row] = f.rows('measurements');
+  assert.deepEqual([row.layout, row.client_position], [extra[1], extra[3]]);
+  const before = f.log.filter(m => m.startsWith('mempool_')).length;
+  for (const changed of [[], ['--layout', 'other', ...extra.slice(2)], [...extra.slice(0, 3), 'far-away']]) {
+    const refused = await f.start({ extra: changed });
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /Run settings or wallet pair changed/);
+  }
+  for (const wrong of [extra.slice(0, 2), extra.slice(2), [...extra.slice(0, 3), 'far away'], ['--layout', '', ...extra.slice(2)]]) {
+    const refused = await f.start({ extra: wrong });
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /Give --layout and --client-position together/);
+  }
+  assert.equal(f.log.filter(m => m.startsWith('mempool_')).length, before);
+});
+
+test('a run from before the layout fields still resumes', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.start()).code, 0);
+  const identity = { domain, addresses: pair.map(w => w.address), count: 1, series: ['normal-payment'],
+    amount: 2000, wrap: 20000, maxFee: 1000, maxTotal: 100000 };
+  const meta = { source: 'simulated', release: 'test', commit: '1234567', machines: 'one machine',
+    network: domain.chain_id, validators: 6 };
+  const old = createHash('sha256').update(JSON.stringify([identity, meta])).digest('hex');
+  assert.equal(JSON.parse(readFileSync(join(f.out, 'state.json'))).fingerprint, old);
+  const [row] = f.rows('measurements');
+  assert(!('layout' in row) && !('client_position' in row));
+  assert.equal((await f.start()).code, 0);
+});
+
+// Read 1 or 2 sees the payment. The next ones are the sender, the recipient and the quote.
+for (const [read, count, fresh] of [[2, 1, true], [3, 2], [4, 2], [5, 2]]) {
+  test(`a validator that is a block behind does not stop the run, read ${read}`, async t => {
+    const f = await fixture(t, { behind: read, fresh });
+    const result = await f.start({ count });
+    assert.equal(result.code, 0, result.stderr);
+    assert(f.log.includes('behind'));
+    assert.deepEqual(f.rows('measurements').map(r => [r.tries, r.confirmed]).at(-1), [count, count]);
+  });
+}
+
+test('a balance that stays old stops the run before the next payment, and it can be resumed', async t => {
+  const options = { stuck: true };
+  const f = await fixture(t, options);
+  const stopped = await f.start({ count: 2 });
+  assert.equal(stopped.code, 1);
+  assert.match(stopped.stderr, /balance of wallet 1 is not the one after the last payment. Resume this run/);
+  assert.equal(f.log.filter(m => m.startsWith('mempool_')).length, 1);
+  options.stuck = false;
+  assert.equal((await f.start({ count: 2 })).code, 0);
+  assert.equal(f.rows().length, 2);
+});
+
+test('a quote refused over the last payment is asked again, and any other refusal is not', async t => {
+  const held = 'mempool dry-run blocked by stale pending `ab`: root sequence or epoch mismatch';
+  const refusals = { asset_fee_quote: [held], transfer_fee_quote: [held, held] };
+  const f = await fixture(t, { fresh: true, refusals });
+  const result = await f.start();
+  assert.equal(result.code, 0, result.stderr);
+  const asked = (log, method) => log.filter(m => m === method).length;
+  assert.deepEqual([asked(f.log, 'asset_fee_quote'), asked(f.log, 'transfer_fee_quote')], [2, 3]);
+  const other = await fixture(t, { refusals: { transfer_fee_quote: ['no such account'] } });
+  assert.equal((await other.start()).code, 1);
+  assert.equal(asked(other.log, 'transfer_fee_quote'), 1);
+  assert(!other.log.some(m => m.startsWith('mempool_')));
 });
 
 test('refusal stops the series without a latency or retry', async t => {

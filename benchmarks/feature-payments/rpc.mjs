@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { recorder } from './timing.mjs';
 
 // Use the wallet proxy's existing dependency for its required Origin header.
@@ -13,6 +14,22 @@ export class Failure extends Error {}
 
 export function check(condition, message) {
   if (!condition) throw new Failure(message);
+}
+
+// The proxy asks the validators in turn, and one of them can still be a block
+// behind, or refuse a quote over the payment that the last block holds. Ask
+// again until the answer fits, and not again once ten seconds are over.
+export async function steady(read, fits = () => true) {
+  const end = performance.now() + 10_000;
+  for (;;) {
+    try {
+      const answer = await read();
+      if (fits(answer) || performance.now() > end) return answer;
+    } catch (error) {
+      if (!error.stale || performance.now() > end) throw error;
+    }
+    await sleep(100);
+  }
 }
 
 // This function also runs in Chromium. Only RPC frames cross the page boundary.
@@ -175,6 +192,7 @@ export async function connect({ proxy, port, trace, dryRun = false }) {
         const failure = new Failure(method + ' failed (' + name + ')');
         failure.code = name;
         failure.tooEarly = /\bNotYetValid\b/.test(reply.error?.message);
+        failure.stale = /\bblocked by stale pending\b/.test(reply.error?.message);
         throw failure;
       }
       return reply.result;

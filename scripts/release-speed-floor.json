@@ -1,0 +1,117 @@
+{
+  "schema": "release-speed-floor-rules-v1",
+  "rule": "docs/specs/payment-latency-v1.md, R4",
+  "payments_needed": 50,
+  "slower_allowed_percent": 20,
+  "settings": [
+    {
+      "name": "POSTFIAT_VALIDATOR_TX_SHARE",
+      "process": "validator",
+      "part": "settings",
+      "read_as": "trimmed word",
+      "on": ["session"],
+      "source": "crates/node/src/validator_loop/send_path.rs, with_network_settings"
+    },
+    {
+      "name": "POSTFIAT_VALIDATOR_TX_SHARE_ACCEPT",
+      "process": "validator",
+      "part": "settings",
+      "read_as": "trimmed word",
+      "on": ["session"],
+      "on_with": "POSTFIAT_VALIDATOR_TX_SHARE",
+      "source": "crates/node/src/validator_loop/send_path.rs, with_network_settings"
+    },
+    {
+      "name": "POSTFIAT_VALIDATOR_SESSION_HELLO",
+      "process": "validator",
+      "part": "settings",
+      "read_as": "exact word",
+      "on": ["v2", "v2-only"],
+      "off": ["v1"],
+      "source": "crates/node/src/transport_session.rs, HelloMode::parse"
+    },
+    {
+      "name": "POSTFIAT_VALIDATOR_ATTENDANCE_RELAY",
+      "process": "validator",
+      "part": "settings",
+      "read_as": "exact word",
+      "on": ["session"],
+      "off": ["one-shot"],
+      "source": "crates/node/src/transport_runtime.rs, AttendanceRelayMode::parse"
+    },
+    {
+      "name": "--poll-ms",
+      "process": "validator",
+      "part": "settings",
+      "read_as": "number after a flag",
+      "on": [250],
+      "default": 100,
+      "source": "crates/node/src/validator_loop.rs, run_transport_validator_node_cli"
+    },
+    {
+      "name": "PROPOSER_REFRESH_ENABLED",
+      "process": "proxy",
+      "part": "settings",
+      "read_as": "true or false",
+      "source": "wallet-proxy/server.js, parseBooleanEnv"
+    },
+    {
+      "name": "FASTPAY_CERTIFY_ENABLED",
+      "process": "proxy",
+      "part": "fastpay",
+      "read_as": "true or false",
+      "source": "wallet-proxy/server.js, parseBooleanEnv"
+    }
+  ],
+  "fastpay": {
+    "on": false,
+    "reason": "FastPay is switched off until v2",
+    "source": "docs/handoffs/2026-12-29___goodalexander__fastpay_v2_and_cobalt_v2_in_construction_and_a_successor_for_the_solana_bridge.md"
+  },
+  "floors": [
+    {
+      "layout": "six-validators-new-jersey-proxy",
+      "client_position": "beside-the-proxy",
+      "validators": 6,
+      "payment": "normal-payment",
+      "median_ms": 2960,
+      "payments": 5,
+      "provisional": true,
+      "in_the_rule": "Six validators, New Jersey proxy, client on the proxy host",
+      "source": "docs/specs/payment-latency-v1.md, section 1, December 16"
+    },
+    {
+      "layout": "six-validators-new-jersey-proxy",
+      "client_position": "beside-the-proxy",
+      "validators": 6,
+      "payment": "fast-payment",
+      "median_ms": 290,
+      "payments": 5,
+      "provisional": true,
+      "in_the_rule": "Six validators, New Jersey proxy, client on the proxy host",
+      "source": "docs/specs/payment-latency-v1.md, section 1, December 16"
+    },
+    {
+      "layout": "25-validators-one-per-machine-three-continents",
+      "client_position": "beside-the-proxy",
+      "validators": 25,
+      "payment": "normal-payment",
+      "median_ms": 4450,
+      "payments": 50,
+      "provisional": false,
+      "in_the_rule": "25 validators, one per machine, three continents",
+      "source": "docs/status/payment-speed-25-validators-20261222.md, which also gives the client's position"
+    },
+    {
+      "layout": "25-validators-on-six-hosts",
+      "client_position": "beside-the-proxy",
+      "validators": 25,
+      "payment": "fast-payment",
+      "median_ms": 1360,
+      "payments": 10,
+      "provisional": true,
+      "in_the_rule": "25 validators on six hosts, client beside the proxy",
+      "source": "docs/status/payment-performance-gate-20261218.md"
+    }
+  ]
+}
