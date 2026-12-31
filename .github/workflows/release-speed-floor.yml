@@ -1,7 +1,8 @@
 name: release-speed-floor
 
 # scripts/release-speed-floor on six validators and the wallet proxy, all on this runner.
-# The times are those of one shared machine, not of a live network.
+# The times are those of one shared machine, not of a live network. They drift there, so the two healthy series have
+# 100 payments each. With 50 each, run 52936154720 of kwandoletcher/postfiatl1v2 came to 134.5% with nothing changed.
 on:
   pull_request:
     paths:
@@ -60,7 +61,7 @@ jobs:
             --features postfiat-node/new-devnet-accounts,postfiat-rpc-sdk/new-devnet-accounts \
             --bin postfiat-node --bin postfiat-root-account --example validator_profile_network
       - id: run
-        name: Send 10 payments to warm up, 50 for a floor, 50 to compare and 50 with a delay, and read the settings each time
+        name: Send 10 payments to warm up, 100 for a floor, 100 to compare and 50 with a delay, and read the settings each time
         run: |
           NET="$RUNNER_TEMP/net" OUT="$RUNNER_TEMP/out"
           exec > >(tee "$OUT/run.txt") 2>&1
@@ -83,7 +84,7 @@ jobs:
           }
           net up --programs target/release
           pay warm-up 10
-          pay first 50
+          pay first 100
           check first scripts/release-speed-floor.json --payments "$OUT/first"
           # This job's floor goes into a copy. The committed file keeps only floors with a source.
           python3 - "$OUT" <<'PY'
@@ -97,7 +98,7 @@ jobs:
           (out / "floors-of-this-run.json").write_text(json.dumps(rules, indent=2) + "\n")
           (out / "delay.txt").write_text(str(max(200, math.ceil(floor["median_ms"] / 4))))
           PY
-          pay next 50
+          pay next 100
           check next "$OUT/floors-of-this-run.json" --payments "$OUT/next"
           net restart validator-3 POSTFIAT_VALIDATOR_TX_SHARE=
           check missing "$OUT/floors-of-this-run.json"
@@ -111,10 +112,10 @@ jobs:
           check delayed "$OUT/floors-of-this-run.json" --payments "$OUT/delayed"
           net secrets "$OUT" | tee "$OUT/secrets.txt"
           echo "secrets=$(cat "$OUT/secrets.txt")" >> "$GITHUB_OUTPUT"
-      - name: "First 50, a layout without a floor: ${{ steps.run.outputs.first_normal }}"
+      - name: "First 100, a layout without a floor: ${{ steps.run.outputs.first_normal }}"
         if: ${{ !cancelled() }}
         run: cat "$RUNNER_TEMP/out/first.txt"
-      - name: "Next 50: ${{ steps.run.outputs.next_normal }}"
+      - name: "Next 100: ${{ steps.run.outputs.next_normal }}"
         if: ${{ !cancelled() }}
         run: cat "$RUNNER_TEMP/out/next.txt"
       - name: "Settings, read from the running processes: ${{ steps.run.outputs.next_settings }}"
@@ -136,13 +137,13 @@ jobs:
         name: "Secrets: ${{ steps.run.outputs.secrets }}"
         if: ${{ !cancelled() }}
         run: benchmarks/feature-payments/local-network "$RUNNER_TEMP/net" secrets "$RUNNER_TEMP/out"
-      - name: "Gate. Red unless every answer above is the expected one and all 150 payments are different"
+      - name: "Gate. Red unless every answer above is the expected one and all 250 payments are different"
         run: |
           cd "$RUNNER_TEMP/out"
           printf 'first 3\nnext 3\nmissing 1\nmisspelled 1\ndelayed 1\n' | diff - exits.txt
           for name in first next delayed; do grep -qx 'settings: pass. 6 settings are on in 6 validators and 1 proxy' "$name.txt"; done
           grep -q '^normal payments: not measured. no floor for one-github-runner-six-validators, ' first.txt
-          grep -q '^normal payments: pass. 50 payments, 50 different IDs, 0 failed, 0 without a time, ' next.txt
+          grep -q '^normal payments: pass. 100 payments, 100 different IDs, 0 failed, 0 without a time, ' next.txt
           grep -qx 'settings: fail. validator-3: POSTFIAT_VALIDATOR_TX_SHARE is off' missing.txt
           grep -qx 'settings: fail. validator-3: POSTFIAT_VALIDATOR_TX_SHARE has a value the node does not know (7 characters)' misspelled.txt
           grep -q '^normal payments: fail. 50 payments, 50 different IDs, 0 failed, 0 without a time, .* more than 120%$' delayed.txt
@@ -150,7 +151,7 @@ jobs:
             grep -qx 'FastPay payments: not measured. FastPay is switched off until v2. proxy: FASTPAY_CERTIFY_ENABLED is on, read but not judged' "$name.txt"
             grep -qx 'release check: not complete' "$name.txt"
           done
-          test "$(cat {first,next,delayed}/samples.jsonl | grep '"step":"normal-payment"' | grep -o '"id":"[0-9a-f]\{96\}"' | sort -u | wc -l)" = 150
+          test "$(cat {first,next,delayed}/samples.jsonl | grep '"step":"normal-payment"' | grep -o '"id":"[0-9a-f]\{96\}"' | sort -u | wc -l)" = 250
           grep -q "folder's path are in 0 of " secrets.txt
           git -C "$GITHUB_WORKSPACE" diff --exit-code -- scripts/release-speed-floor.json
       - name: Upload
