@@ -3,6 +3,8 @@ name: release-speed-floor
 # scripts/release-speed-floor on six validators and the wallet proxy, all on this runner.
 # The times are those of one shared machine, not of a live network.
 on:
+  push:
+    branches: [ci/release-speed-floor]
   pull_request:
     paths:
       - .github/workflows/release-speed-floor.yml
