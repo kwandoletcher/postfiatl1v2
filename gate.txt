@@ -1,0 +1,54 @@
+Run 52939809007, commit c33596169: what the two assertions of its Gate step saw
+
+1. The whole Gate step in that run's own log, up to the first line of the next step, colour codes removed:
+2026-12-31T10:01:53.5513839Z ##[group]Run cd "$RUNNER_TEMP/out"
+2026-12-31T10:01:53.5514568Z cd "$RUNNER_TEMP/out"
+2026-12-31T10:01:53.5515230Z printf 'first 3\nnext 3\nmissing 1\nmisspelled 1\ndelayed 1\n' | diff - exits.txt
+2026-12-31T10:01:53.5516426Z for name in first next delayed; do grep -qx 'settings: pass. 6 settings are on in 6 validators and 1 proxy' "$name.txt"; done
+2026-12-31T10:01:53.5517720Z grep -q '^normal payments: not measured. no floor for one-github-runner-six-validators, ' first.txt
+2026-12-31T10:01:53.5518912Z grep -q '^normal payments: pass. 100 payments, 100 different IDs, 0 failed, 0 without a time, ' next.txt
+2026-12-31T10:01:53.5520004Z grep -qx 'settings: fail. validator-3: POSTFIAT_VALIDATOR_TX_SHARE is off' missing.txt
+2026-12-31T10:01:53.5521287Z grep -qx 'settings: fail. validator-3: POSTFIAT_VALIDATOR_TX_SHARE has a value the node does not know (7 characters)' misspelled.txt
+2026-12-31T10:01:53.5522749Z grep -q '^normal payments: fail. 50 payments, 50 different IDs, 0 failed, 0 without a time, .* more than 120%$' delayed.txt
+2026-12-31T10:01:53.5523608Z for name in first next; do
+2026-12-31T10:01:53.5524726Z   grep -qx 'FastPay payments: not measured. FastPay is switched off until v2. proxy: FASTPAY_CERTIFY_ENABLED is on, read but not judged' "$name.txt"
+2026-12-31T10:01:53.5525807Z   grep -qx 'release check: not complete' "$name.txt"
+2026-12-31T10:01:53.5526362Z done
+2026-12-31T10:01:53.5527161Z test "$(cat {first,next,delayed}/samples.jsonl | grep '"step":"normal-payment"' | grep -o '"id":"[0-9a-f]\{96\}"' | sort -u | wc -l)" = 250
+2026-12-31T10:01:53.5528174Z grep -q "folder's path are in 0 of " secrets.txt
+2026-12-31T10:01:53.5528918Z git -C "$GITHUB_WORKSPACE" diff --exit-code -- scripts/release-speed-floor.json
+2026-12-31T10:01:53.5573338Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-31T10:01:53.5573868Z env:
+2026-12-31T10:01:53.5574382Z   COMMIT: c33596169e2e8c7caee9ca694b1db4aa5aff0ee7
+2026-12-31T10:01:53.5574847Z ##[endgroup]
+2026-12-31T10:01:53.6151634Z ##[group]Run actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+Lines the step printed after ##[endgroup]: 0. diff and test print nothing when they pass.
+
+2. The same two lines again, on the files that run uploaded, with their exit codes
+
+exits.txt, whole:
+first 3
+next 3
+missing 1
+misspelled 1
+delayed 1
+
+$ printf 'first 3\nnext 3\nmissing 1\nmisspelled 1\ndelayed 1\n' | diff - exits.txt
+lines printed: 0, exit code: 0
+
+first: 100 normal payments, 100 different IDs
+next: 100 normal payments, 100 different IDs
+delayed: 50 normal payments, 50 different IDs
+all three: 250 normal payments, 250 different IDs
+
+$ test "$(cat {first,next,delayed}/samples.jsonl | grep '"step":"normal-payment"' | grep -o '"id":"[0-9a-f]\{96\}"' | sort -u | wc -l)" = 250
+exit code: 0
+
+3. Both can fail
+
+exits.txt with "next 1" instead of "next 3", diff prints and gives 1:
+2c2
+< next 3
+---
+> next 1
+one ID repeated in place of another: 250 payments, 249 different IDs, test gives 1

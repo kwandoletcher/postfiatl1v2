@@ -1,0 +1,104 @@
+name: release-speed-gate
+# Repeats the two assertions of the Gate step of run 52939809007 on the files that run uploaded, and prints what they see.
+on:
+  push:
+    branches: [ci/release-speed-gate]
+permissions:
+  contents: read
+  actions: read
+env:
+  RUN: "52939809007"
+  ARTIFACT: "18320803985"
+  HEAD: c33596169e2e8c7caee9ca694b1db4aa5aff0ee7
+  GH_TOKEN: ${{ github.token }}
+  API: repos/kwandoletcher/postfiatl1v2/actions
+defaults:
+  run:
+    shell: bash
+jobs:
+  gate:
+    name: The Gate step of run 52939809007, its files checked again with the output shown
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: files
+        name: Fetch the run's record, its upload and its log
+        run: |
+          mkdir "$RUNNER_TEMP/out"; cd "$RUNNER_TEMP"
+          gh api "$API/runs/$RUN/artifacts" > artifacts.json
+          gh api "$API/artifacts/$ARTIFACT/zip" > upload.zip
+          said=$(jq -r --argjson id "$ARTIFACT" '.artifacts[] | select(.id == $id) | .digest' artifacts.json)
+          test "sha256:$(sha256sum upload.zip | cut -c1-64)" = "$said"
+          unzip -q upload.zip -d out
+          gh api "$API/runs/$RUN/jobs" > jobs.json
+          jq -e --arg head "$HEAD" '.jobs | length == 1 and .[0].head_sha == $head and .[0].run_attempt == 1' jobs.json > /dev/null
+          gh api "$API/jobs/$(jq -r '.jobs[0].id' jobs.json)/logs" | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g' > log.txt
+          echo "digest=$said" >> "$GITHUB_OUTPUT"
+          echo "gate=$(jq -r '.jobs[0].steps[] | select(.name | startswith("Gate.")) | .conclusion' jobs.json)" >> "$GITHUB_OUTPUT"
+      - id: again
+        name: Repeat both assertions and print what they see
+        run: |
+          cd "$RUNNER_TEMP/out"
+          ids() { cat "$@" | grep '"step":"normal-payment"' | grep -o '"id":"[0-9a-f]\{96\}"'; }
+          code() { if "$@" > /dev/null; then echo 0; else echo $?; fi; }
+          wanted() { printf 'first 3\nnext 3\nmissing 1\nmisspelled 1\ndelayed 1\n'; }
+          # The two lines of the Gate step, word for word. The step ran them with bash -e, so either one would have stopped it.
+          one="printf 'first 3\nnext 3\nmissing 1\nmisspelled 1\ndelayed 1\n' | diff - exits.txt"
+          two='test "$(cat {first,next,delayed}/samples.jsonl | grep '"'"'"step":"normal-payment"'"'"' | grep -o '"'"'"id":"[0-9a-f]\{96\}"'"'"' | sort -u | wc -l)" = 250'
+          for line in "$one" "$two"; do
+            grep -qF -- "          $line" <(git -C "$GITHUB_WORKSPACE" show "$HEAD:.github/workflows/release-speed-floor.yml" | sed -n '/- name: "Gate\./,/- name: Upload/p') || { printf 'not in the Gate step: %s\n' "$line"; exit 1; }
+          done
+          sed -n '/##\[group\]Run cd "$RUNNER_TEMP\/out"/,/##\[group\]Run actions\/upload-artifact/p' "$RUNNER_TEMP/log.txt" > ../step.txt
+          test "$(grep -c '##\[group\]' ../step.txt)" = 2
+          sed '1,/##\[endgroup\]/d;$d' ../step.txt | wc -l > ../printed.txt
+          sed 's/^next 3$/next 1/' exits.txt > changed-exits.txt
+          { ids {first,next,delayed}/samples.jsonl | tail -n +2; ids first/samples.jsonl | sed -n 2p; } > repeated.txt
+          {
+            echo "Run $RUN, commit ${HEAD:0:9}: what the two assertions of its Gate step saw"
+            echo
+            echo "1. The whole Gate step in that run's own log, up to the first line of the next step, colour codes removed:"
+            cat ../step.txt
+            echo "Lines the step printed after ##[endgroup]: $(cat ../printed.txt). diff and test print nothing when they pass."
+            echo
+            echo "2. The same two lines again, on the files that run uploaded, with their exit codes"
+            echo
+            echo "exits.txt, whole:"
+            cat exits.txt
+            echo
+            echo "\$ $one"
+            echo "lines printed: $(eval "$one" | wc -l), exit code: $(code eval "$one")"
+            echo
+            for series in first next delayed; do echo "$series: $(ids $series/samples.jsonl | wc -l) normal payments, $(ids $series/samples.jsonl | sort -u | wc -l) different IDs"; done
+            echo "all three: $(ids {first,next,delayed}/samples.jsonl | wc -l) normal payments, $(ids {first,next,delayed}/samples.jsonl | sort -u | wc -l) different IDs"
+            echo
+            echo "\$ $two"
+            echo "exit code: $(code eval "$two")"
+            echo
+            echo "3. Both can fail"
+            echo
+            echo "exits.txt with \"next 1\" instead of \"next 3\", diff prints and gives $(code diff <(wanted) changed-exits.txt):"
+            diff <(wanted) changed-exits.txt || true
+            echo "one ID repeated in place of another: $(wc -l < repeated.txt) payments, $(sort -u repeated.txt | wc -l) different IDs, test gives $(code test "$(sort -u repeated.txt | wc -l)" = 250)"
+          } > "$RUNNER_TEMP/gate.txt"
+          ids {first,next,delayed}/samples.jsonl | cut -c7-102 > "$RUNNER_TEMP/ids.txt"
+          cat "$RUNNER_TEMP/gate.txt"
+          echo "printed=$(cat ../printed.txt)" >> "$GITHUB_OUTPUT"
+          echo "exits=$(paste -sd, exits.txt | sed 's/,/, /g')" >> "$GITHUB_OUTPUT"
+          echo "diff=$(code eval "$one")" >> "$GITHUB_OUTPUT"
+          echo "ids=first $(ids first/samples.jsonl | sort -u | wc -l), next $(ids next/samples.jsonl | sort -u | wc -l), delayed $(ids delayed/samples.jsonl | sort -u | wc -l), all $(ids {first,next,delayed}/samples.jsonl | sort -u | wc -l) different of $(ids {first,next,delayed}/samples.jsonl | wc -l)" >> "$GITHUB_OUTPUT"
+          echo "test=$(code eval "$two")" >> "$GITHUB_OUTPUT"
+      - name: "Gate step of run 52939809007: ${{ steps.files.outputs.gate }}, ${{ steps.again.outputs.printed }} lines printed. Its upload has the digest GitHub recorded, ${{ steps.files.outputs.digest }}"
+        run: test "${{ steps.files.outputs.gate }}" = success
+      - name: "exits.txt: ${{ steps.again.outputs.exits }}. diff against the expected five: exit code ${{ steps.again.outputs.diff }}"
+        run: cat "$RUNNER_TEMP/out/exits.txt"
+      - name: "Different normal payment IDs: ${{ steps.again.outputs.ids }}. test = 250: exit code ${{ steps.again.outputs.test }}"
+        run: sort -u "$RUNNER_TEMP/ids.txt" | wc -l
+      - name: Both files kept beside this workflow are what this run printed, byte for byte
+        run: |
+          cmp gate.txt "$RUNNER_TEMP/gate.txt"
+          cmp ids.txt "$RUNNER_TEMP/ids.txt"
