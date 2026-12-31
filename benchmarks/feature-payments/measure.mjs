@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { account, appointment, certify, committee, deposit, fast, inventory, natural, normal, quoteFast } from './wallet.mjs';
-import { check, Failure } from './rpc.mjs';
+import { check, Failure, steady } from './rpc.mjs';
 import { results } from './results.mjs';
 import { normalSteps } from './timing.mjs';
 
@@ -84,6 +84,15 @@ async function visible({ call, wallets, domain }, expected) {
   if (owned != null && owned !== (await inventory(call, wallets[index], domain)).total) return false;
   if (recipientOwned != null && recipientOwned !== (await inventory(call, wallets[1], domain)).total) return false;
   return true;
+}
+
+// A wallet as this run last left it. An older balance would go into the next
+// expected balance, and the run could never see that one, so stop before sending.
+async function current({ call, wallets, balances }, index) {
+  const fits = a => balances[index] == null || a.balance === balances[index];
+  const a = await steady(() => account(call, wallets[index]), fits);
+  check(fits(a), 'The balance of wallet ' + (index + 1) + ' is not the one after the last payment. Resume this run.');
+  return a;
 }
 
 async function poll(read) {
@@ -182,6 +191,8 @@ async function settle(ctx, log, plan) {
   }
   if (outcome.accepted) {
     check(await poll(() => visible(ctx, p.expected)), 'Confirmed, waiting for matching balances. Resume this run.');
+    if (p.expected.balance != null) ctx.balances[p.expected.index] = p.expected.balance;
+    if (p.expected.recipient != null) ctx.balances[1] = p.expected.recipient;
   }
   const { expected, nonce, valid_from_height, outcome: saved, ...row } = p;
   const balance_visible_ms = !resumed && outcome.accepted ? elapsed(start) : null;
@@ -207,7 +218,7 @@ async function perform(ctx, step, plan, setup = false) {
 
 async function prepare(ctx, index) {
   const w = ctx.wallets[index];
-  const a = await account(ctx.call, w);
+  const a = await current(ctx, index);
   if (a.epoch || ctx.previewKeys.has(index)) return a;
   if (ctx.dryRun && a.balance === 0) {
     ctx.preview.push({ step: 'appoint-' + (index + 1), requires: 'funding' });
@@ -218,12 +229,12 @@ async function prepare(ctx, index) {
     ctx.previewKeys.add(index);
     return a;
   }
-  return account(ctx.call, w);
+  return current(ctx, index);
 }
 
 async function execute(ctx, step) {
   const a = await prepare(ctx, 0);
-  const b = step === 'normal-payment' ? await account(ctx.call, ctx.wallets[1]) : await prepare(ctx, 1);
+  const b = step === 'normal-payment' ? await current(ctx, 1) : await prepare(ctx, 1);
   if (step === 'normal-payment') return perform(ctx, step, await normal(ctx, a, b));
   const unwrap = step === 'out-of-fastpay';
   const owned = await inventory(ctx.call, ctx.wallets[unwrap ? 1 : 0], ctx.domain);
@@ -253,7 +264,7 @@ export async function measure(options, call, wallets, domain, validators) {
   if (options.cert) identity.cert = true;
   const log = dryRun ? null : results(dir, identity, meta);
   let previewSpent = 0;
-  const ctx = { ...options, call, wallets, domain, validators, log, previewKeys: new Set(), preview: [],
+  const ctx = { ...options, call, wallets, domain, validators, log, previewKeys: new Set(), preview: [], balances: [],
     budget(fee, principal) {
       check(natural(fee) <= maxFee, 'Fee exceeds --max-fee-atoms');
       const total = (log?.state.spent ?? previewSpent) + fee + natural(principal);
